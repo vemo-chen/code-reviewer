@@ -25,6 +25,7 @@ public class CodeReviewEventEntity {
     private String submitBranch;
     private Date submitTime;
     private String mrState;
+    private Long mrSupersededAtMs;
     private String mrHeadSha;
     private String mergedSha;
     private String idempotentKey;

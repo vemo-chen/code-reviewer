@@ -76,6 +76,22 @@ class GitLabProjectResolverTest {
     }
 
     @Test
+    void shouldNormalizePortsAndBlockUntrustedInstancesBeforeSendingCredentials() {
+        assertEquals("https://gitlab.example.test", GitLabProjectResolver.origin("HTTPS://Gitlab.Example.Test:443/a/b"));
+        assertThrows(DomainException.class, () -> GitLabProjectResolver.origin("https://user@host.test/a/b"));
+        GitLabProperties properties = new GitLabProperties();
+        properties.setTrustedOrigins(java.util.Collections.singletonList(" HTTPS://Gitlab.Example.Test:443/ "));
+        properties.requireTrustedOrigin("https://gitlab.example.test");
+        properties.requireTrustedOrigin("HTTPS://Gitlab.Example.Test:443/");
+        assertThrows(DomainException.class, () -> GitLabProjectResolver.origin("http://lab.test:99999/a/b"));
+        assertThrows(DomainException.class, () -> GitLabProjectResolver.origin("ftp://lab.test/a/b"));
+        GitLabApiClient client = new GitLabApiClient(properties, new ObjectMapper(), new OkHttpClient());
+        assertThrows(DomainException.class, () -> client.getProjectByPath(
+            mockWebServer.url("/").toString(), "team/project", "synthetic"));
+        assertEquals(0, mockWebServer.getRequestCount());
+    }
+
+    @Test
     void shouldRejectInvalidGitLabUrl() {
         assertThrows(DomainException.class, () -> gitLabProjectResolver.extractProjectPath("not-a-url"));
     }

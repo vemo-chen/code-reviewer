@@ -11,10 +11,12 @@ import com.vemo.codereview.review.model.ReviewTaskLifecycle;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 @Service
+@RequiredArgsConstructor
 public class ReviewStateService {
 
     private static final int MAX_RETRY_COUNT = 3;
@@ -22,9 +24,44 @@ public class ReviewStateService {
     private final ReviewEventStoreMapper codeReviewEventMapper;
     private final ReviewTaskStoreMapper codeReviewTaskMapper;
 
-    public ReviewStateService(ReviewEventStoreMapper codeReviewEventMapper, ReviewTaskStoreMapper codeReviewTaskMapper) {
-        this.codeReviewEventMapper = codeReviewEventMapper;
-        this.codeReviewTaskMapper = codeReviewTaskMapper;
+    public CodeReviewTaskEntity createPendingTask(CodeReviewEventEntity event, String type, String targetId,
+                                                   String title, Date now) {
+        CodeReviewTaskEntity task = new CodeReviewTaskEntity();
+        task.setEventId(event.getId());
+        task.setTaskType(type);
+        task.setSourcePlatform(event.getSourcePlatform());
+        task.setProjectId(event.getProjectId());
+        task.setTargetId(targetId);
+        task.setTargetTitle(title);
+        task.setStatus(ReviewTaskLifecycle.PENDING.name());
+        task.setRetryCount(0);
+        task.setCreatedAt(now);
+        task.setUpdatedAt(now);
+        codeReviewTaskMapper.insert(task);
+        markEventTaskCreated(event);
+        return task;
+    }
+
+    public static UpdateWrapper<CodeReviewTaskEntity> pendingUpdate(Long taskId) {
+        return new UpdateWrapper<CodeReviewTaskEntity>().eq("id", taskId)
+            .set("status", ReviewTaskLifecycle.PENDING.name())
+            .set("retry_count", 0)
+            .set("next_retry_at", null)
+            .set("execution_token", null)
+            .set("error_code", null)
+            .set("error_message", null)
+            .set("started_at", null)
+            .set("finished_at", null)
+            .set("updated_at", new Date());
+    }
+
+    public void cancelStale(Long taskId, String token) {
+        Date now = new Date();
+        codeReviewTaskMapper.update(null, new UpdateWrapper<CodeReviewTaskEntity>()
+            .eq("id", taskId).eq("status", ReviewTaskLifecycle.RUNNING.name())
+            .isNull(token == null, "execution_token").eq(token != null, "execution_token", token)
+            .set("status", ReviewTaskLifecycle.CANCELED.name()).set("execution_token", null)
+            .set("next_retry_at", null).set("finished_at", now).set("updated_at", now));
     }
 
     public void markEventTaskCreated(CodeReviewEventEntity event) {
@@ -37,9 +74,7 @@ public class ReviewStateService {
         if (event == null) {
             return;
         }
-        event.setStatus(ReviewEventLifecycle.PROCESSED.name());
-        event.setUpdatedAt(new Date());
-        codeReviewEventMapper.updateById(event);
+        updateEventStatus(event, ReviewEventLifecycle.PROCESSED);
     }
 
     public void markEventFailed(Long eventId) {
@@ -214,9 +249,14 @@ public class ReviewStateService {
             throw new DomainException("EVENT_STATE_INVALID",
                 "Invalid event status transition: " + current + " -> " + target);
         }
+        updateEventStatus(event, target);
+    }
+
+    private void updateEventStatus(CodeReviewEventEntity event, ReviewEventLifecycle target) {
         event.setStatus(target.name());
         event.setUpdatedAt(new Date());
-        codeReviewEventMapper.updateById(event);
+        codeReviewEventMapper.update(null, new UpdateWrapper<CodeReviewEventEntity>().eq("id", event.getId())
+            .set("status", event.getStatus()).set("updated_at", event.getUpdatedAt()));
     }
 
     private void transitionTask(CodeReviewTaskEntity task, ReviewTaskLifecycle target,

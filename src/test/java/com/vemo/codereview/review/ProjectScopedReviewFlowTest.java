@@ -54,6 +54,8 @@ import java.util.Collections;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -121,6 +123,7 @@ class ProjectScopedReviewFlowTest {
             weComNotificationService,
             reviewStateService,
             projectConfigService,
+            new com.vemo.codereview.project.service.ProjectBranchReviewPolicy(),
             projectTemplateResolverService,
             reviewRuleService,
             reviewContextEnrichmentService,
@@ -131,6 +134,18 @@ class ProjectScopedReviewFlowTest {
             reviewBatchExecutor,
             reviewBatchAggregator
         );
+    }
+
+    @Test
+    void shouldNotFetchOrPublishForSupersededTask() {
+        CodeReviewEventEntity event = buildMrEvent("old");
+        event.setMrState("SUPERSEDED");
+        when(reviewTaskStoreMapper.selectById(1L)).thenReturn(buildTask());
+        when(reviewEventStoreMapper.selectById(10L)).thenReturn(event);
+        when(projectConfigService.findById(2001L)).thenReturn(buildProjectConfig(true, true, "mock", "rules"));
+        org.junit.jupiter.api.Assertions.assertNull(reviewTaskWorker.process(1L));
+        verify(reviewStateService).cancelStale(eq(1L), anyString());
+        org.mockito.Mockito.verifyNoInteractions(gitLabReviewTargetService, gitLabCommentPublisher, weComNotificationService);
     }
 
     @Test
@@ -183,8 +198,27 @@ class ProjectScopedReviewFlowTest {
             eq(reviewSummary), eq(response), any(ReviewExecutionContext.class));
     }
 
-    @Test
-    void shouldUseProjectWebhookAndPublishWhenProjectEnablesOutputs() {
+    @ParameterizedTest
+    @ValueSource(strings = {"\"sha\":\"other\"", "\"diff_refs\":{\"head_sha\":\"other\"}",
+        "\"sha\":\"head-1\",\"diff_refs\":{\"head_sha\":\"other\"}", "\"sha\":null"})
+    void mustNotReviewOrNotifyForUnverifiedMrHead(String fields) throws Exception {
+        when(reviewTaskStoreMapper.selectById(1L)).thenReturn(buildTask());
+        when(reviewEventStoreMapper.selectById(10L)).thenReturn(buildMrEvent("head-1"));
+        when(projectConfigService.findById(2001L)).thenReturn(buildProjectConfig(true, true, "mock", null));
+        GitLabChangesPayload changes = new ObjectMapper()
+            .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .readValue("{\"target_branch\":\"test-cr\"," + fields + "}", GitLabChangesPayload.class);
+        when(gitLabReviewTargetService.getMergeRequestChanges(any(), anyLong(), eq("7"), any())).thenReturn(changes);
+
+        org.junit.jupiter.api.Assertions.assertNull(reviewTaskWorker.process(1L));
+        verify(reviewStateService).cancelStale(eq(1L), anyString());
+        org.mockito.Mockito.verifyNoInteractions(reviewContextEnrichmentService, llmConfigResolverService,
+            llmGatewayService, reviewResultPersistenceService, gitLabCommentPublisher, weComNotificationService);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unchanged", "refresh", "rotateGitLab", "rotateWeCom", "transfer", "diffRefsOnly"})
+    void shouldUseProjectWebhookAndPublishWhenProjectEnablesOutputs(String change) {
         CodeReviewTaskEntity task = buildTask();
         ProjectProfileEntity projectConfig = buildProjectConfig(true, true,
             "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=project-key", null);
@@ -198,9 +232,23 @@ class ProjectScopedReviewFlowTest {
         commentEntity.setSeverity("HIGH");
         commentEntity.setCategory("Project hard rule");
 
+        CodeReviewEventEntity event = buildMrEvent("head-1");
+        event.setPayloadJson("{\"object_attributes\":{\"source_branch\":\"feature/a\",\"target_branch\":\"test-cr\"}}");
+        ProjectProfileEntity latest = buildProjectConfig(true, true, projectConfig.getWecomWebhookUrl(), null);
+        if ("refresh".equals(change)) latest.setUpdatedAt(new java.util.Date());
+        if ("rotateGitLab".equals(change)) latest.setGitlabWebhookToken("replacement");
+        if ("rotateWeCom".equals(change)) latest.setWecomWebhookUrl("replacement");
+        if ("transfer".equals(change)) latest.setReviewBranches("release");
+        GitLabChangesPayload changes = buildChangesPayload();
+        if ("diffRefsOnly".equals(change)) {
+            changes.setSha(null);
+            GitLabChangesPayload.DiffRefs refs = new GitLabChangesPayload.DiffRefs();
+            refs.setHeadSha("head-1");
+            changes.setDiffRefs(refs);
+        }
         when(reviewTaskStoreMapper.selectById(1L)).thenReturn(task);
-        when(reviewEventStoreMapper.selectById(10L)).thenReturn(buildMrEvent("head-1"));
-        when(projectConfigService.findById(2001L)).thenReturn(projectConfig);
+        when(reviewEventStoreMapper.selectById(10L)).thenReturn(event);
+        when(projectConfigService.findById(2001L)).thenReturn(projectConfig, latest);
         when(reviewRuleService.getDefaultPromptText()).thenReturn("default prompt");
         when(projectTemplateResolverService.resolveEffectivePrompt(eq(projectConfig), eq("default prompt"))).thenReturn(null);
         when(projectTemplateResolverService.resolveEffectiveFileExtensions(eq(projectConfig))).thenReturn(null);
@@ -209,7 +257,7 @@ class ProjectScopedReviewFlowTest {
             1001L,
             "7",
             "project-token"
-        )).thenReturn(buildChangesPayload());
+        )).thenReturn(changes);
         when(promptBuilderService.build(any(ReviewExecutionContext.class))).thenReturn(reviewPromptPayload);
         when(llmGatewayService.review(eq(2001L), eq(reviewPromptPayload))).thenReturn(response);
         when(reviewResponseParser.parse(response)).thenReturn(reviewSummary);
@@ -227,20 +275,24 @@ class ProjectScopedReviewFlowTest {
 
         reviewTaskWorker.process(1L);
 
-        verify(gitLabCommentPublisher).publishMergeRequest(
+        boolean publish = !"rotateGitLab".equals(change) && !"transfer".equals(change);
+        boolean notify = !"rotateWeCom".equals(change) && !"transfer".equals(change);
+        verify(gitLabCommentPublisher, org.mockito.Mockito.times(publish ? 1 : 0)).publishMergeRequest(
             "http://gitlab.example.com/group/subgroup/mas-core",
             1001L,
             "7",
             resultEntity,
             "project-token"
         );
-        verify(weComNotificationService).notifyReviewResult(
+        ArgumentCaptor<ReviewNotificationMetadata> metadata = ArgumentCaptor.forClass(ReviewNotificationMetadata.class);
+        verify(weComNotificationService, org.mockito.Mockito.times(notify ? 1 : 0)).notifyReviewResult(
             eq(2001L),
-            any(),
+            metadata.capture(),
             eq(resultEntity),
             eq(Arrays.asList(commentEntity)),
             eq("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=project-key")
         );
+        if (notify) assertEquals("test-cr", metadata.getValue().getSubmitBranch());
     }
 
     @Test
@@ -406,10 +458,11 @@ class ProjectScopedReviewFlowTest {
         CodeReviewEventEntity event = new CodeReviewEventEntity();
         event.setId(10L);
         event.setObjectType("push");
-        event.setSubmitBranch("test-cr");
-        event.setPayloadJson("{\"object_kind\":\"push\",\"before\":\"base-a\",\"after\":\"head-c\","
+        event.setProjectId(2001L);
+        event.setSubmitBranch("feature/foo");
+        event.setPayloadJson("{\"object_kind\":\"push\",\"ref\":\"refs/heads/feature/foo\",\"before\":\"base-a\",\"after\":\"head-c\","
             + "\"total_commits_count\":3,\"commits\":[{\"id\":\"head-c\"}]}");
-        ProjectProfileEntity projectConfig = buildProjectConfig(false, false, null, null);
+        ProjectProfileEntity projectConfig = buildProjectConfig(false, true, "mock", null);
         ReviewPromptPayload prompt = new ReviewPromptPayload();
         ChatCompletionResponse response = new ChatCompletionResponse();
         response.setModel("deepseek-chat");
@@ -422,7 +475,7 @@ class ProjectScopedReviewFlowTest {
         when(projectTemplateResolverService.resolveEffectivePrompt(eq(projectConfig), eq("default prompt"))).thenReturn(null);
         when(projectTemplateResolverService.resolveEffectiveFileExtensions(eq(projectConfig))).thenReturn(null);
         when(gitLabReviewTargetService.getPushChanges(
-            eq("http://gitlab.example.com/group/subgroup/mas-core"), eq(1001L), eq("base-a"), eq("head-c"), eq("test-cr"),
+            eq("http://gitlab.example.com/group/subgroup/mas-core"), eq(1001L), eq("base-a"), eq("head-c"), eq("feature/foo"),
             any(), eq("project-token"))).thenReturn(buildChangesPayload());
         when(promptBuilderService.build(any(ReviewExecutionContext.class))).thenReturn(prompt);
         when(llmGatewayService.review(2001L, prompt)).thenReturn(response);
@@ -437,6 +490,9 @@ class ProjectScopedReviewFlowTest {
         assertEquals("base-a", context.getBeforeSha());
         assertEquals("head-c", context.getAfterSha());
         assertEquals(Integer.valueOf(3), context.getCommitCount());
+        ArgumentCaptor<ReviewNotificationMetadata> metadata = ArgumentCaptor.forClass(ReviewNotificationMetadata.class);
+        verify(weComNotificationService).notifyReviewResult(eq(2001L), metadata.capture(), any(), any(), eq("mock"));
+        assertEquals("feature/foo", metadata.getValue().getSubmitBranch());
         verify(gitLabReviewTargetService, never()).getCommitChanges(any(), anyLong(), any(), any(), any());
     }
 
@@ -456,6 +512,7 @@ class ProjectScopedReviewFlowTest {
         CodeReviewEventEntity event = new CodeReviewEventEntity();
         event.setId(10L);
         event.setObjectType("merge_request");
+        event.setProjectId(2001L);
         event.setSubmitBranch("test-cr");
         event.setMrHeadSha(headSha);
         return event;
@@ -465,6 +522,7 @@ class ProjectScopedReviewFlowTest {
         CodeReviewEventEntity event = new CodeReviewEventEntity();
         event.setId(10L);
         event.setObjectType("push");
+        event.setProjectId(2001L);
         event.setSubmitBranch("test-cr");
         event.setPayloadJson("{\"object_kind\":\"push\",\"before\":\"base-a\",\"after\":\"head-c\","
             + "\"total_commits_count\":3,\"commits\":[{\"id\":\"head-c\"}]}");
@@ -489,6 +547,8 @@ class ProjectScopedReviewFlowTest {
 
     private GitLabChangesPayload buildChangesPayload() {
         GitLabChangesPayload payload = new GitLabChangesPayload();
+        payload.setTargetBranch("test-cr");
+        payload.setSha("head-1");
         payload.setChanges(Collections.<GitLabChangesPayload.Change>emptyList());
         return payload;
     }

@@ -1,6 +1,6 @@
 ﻿
 <template>
-  <section class="list-page">
+  <section class="list-page review-list-page">
     <section class="query-panel">
       <el-form :inline="true" :model="queryForm" @submit.prevent>
         <el-form-item>
@@ -19,6 +19,7 @@
             <el-option label="执行中" value="RUNNING" />
             <el-option label="成功" value="SUCCESS" />
             <el-option label="失败" value="FAILED" />
+            <el-option label="已取消" value="CANCELED" />
           </el-select>
         </el-form-item>
         <el-form-item>
@@ -162,7 +163,7 @@
             {{ formatDateTime(row.updatedAt) }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="220" fixed="right">
+        <el-table-column label="操作" width="220" :fixed="compactActions ? false : 'right'">
           <template #default="{ row }">
             <div class="action-group">
               <el-button link type="warning" :loading="detailLoadingId === row.taskId" @click="openDetail(row)">
@@ -171,7 +172,7 @@
               <el-button
                 link
                 type="warning"
-                :disabled="!canManualRetry(row.status)"
+                :disabled="!canManualRetry(row)"
                 :loading="retryLoadingId === row.taskId"
                 @click="retryTask(row)"
               >
@@ -456,6 +457,7 @@ import {
 } from "../../api/dashboard";
 import { fetchProjects } from "../../api/projects";
 import { useAuthStore } from "../../stores/auth";
+import { useCompactActions } from "../useCompactActions";
 
 hljs.registerLanguage("bash", bash);
 hljs.registerLanguage("cpp", cpp);
@@ -479,6 +481,7 @@ interface GitLabUserOption {
 }
 
 interface ReviewRecordItem {
+  manualRetryAllowed?: boolean;
   taskId: number;
   projectId: number | null;
   projectName: string;
@@ -599,7 +602,7 @@ const codeLanguageOptions = [
 ];
 
 const hasSelection = computed(() => selectedRows.value.length > 0);
-const retryableSelectedRows = computed(() => selectedRows.value.filter((row) => canManualRetry(row.status)));
+const retryableSelectedRows = computed(() => selectedRows.value.filter(canManualRetry));
 const currentUserId = computed(() => authStore.user?.userId ?? null);
 const isAdmin = computed(() => authStore.isAdmin);
 
@@ -778,8 +781,9 @@ const openDetail = async (row: ReviewRecordItem) => {
   }
 };
 
-const canManualRetry = (status: string | null | undefined) => {
-  const normalized = (status || "").toUpperCase();
+const canManualRetry = (row: ReviewRecordItem) => {
+  if (row.manualRetryAllowed !== undefined) return row.manualRetryAllowed;
+  const normalized = (row.status || "").toUpperCase();
   return normalized === "FAILED" || normalized === "SUCCESS";
 };
 
@@ -815,7 +819,7 @@ const openFlowDialog = () => {
   flowDialogVisible.value = true;
 };
 
-const isRowSelectable = (row: ReviewRecordItem) => canManualRetry(row.status);
+const isRowSelectable = (row: ReviewRecordItem) => canManualRetry(row);
 
 const confirmRetry = (count: number) =>
   ElMessageBox.confirm(
@@ -842,7 +846,7 @@ const confirmInterrupt = () =>
   );
 
 const retryTask = async (row: ReviewRecordItem) => {
-  if (!canManualRetry(row.status)) {
+  if (!canManualRetry(row)) {
     return;
   }
   try {
@@ -1066,6 +1070,9 @@ const formatTaskStatus = (status: string | null | undefined) => {
   if (normalized === "FAILED") {
     return "失败";
   }
+  if (normalized === "CANCELED") {
+    return "已取消";
+  }
   return "--";
 };
 
@@ -1184,6 +1191,7 @@ const highlightCode = (value: string | null | undefined, language: string) => {
   return escapeHtml(value);
 };
 
+const compactActions = useCompactActions();
 onMounted(async () => {
   try {
     await Promise.all([loadProjects(), loadRecords()]);
@@ -1197,6 +1205,7 @@ onMounted(async () => {
 <style scoped>
 .list-page {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 20px;
 }
 
@@ -1401,7 +1410,7 @@ onMounted(async () => {
 
 :deep(.el-table) {
   --el-table-header-bg-color: var(--cr-surface-low);
-  --el-table-row-hover-bg-color: rgba(255, 140, 0, 0.04);
+  --el-table-row-hover-bg-color: #fffaf5;
   --el-table-border-color: transparent;
   border-radius: 8px;
 }
@@ -2375,5 +2384,10 @@ onMounted(async () => {
   .detail-metric--align-end {
     text-align: left;
   }
+}
+@media (max-width: 720px) {
+  .query-panel :deep(.el-form-item) { width: 100%; max-width: 100%; margin-right: 0; }
+  .query-panel :deep(.el-date-editor) { max-width: 100%; min-width: 0; }
+  .pagination-actions { max-width: 100%; overflow-x: auto; }
 }
 </style>

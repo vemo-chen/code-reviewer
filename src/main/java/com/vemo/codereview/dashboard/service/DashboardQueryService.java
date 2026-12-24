@@ -13,6 +13,7 @@ import com.vemo.codereview.dashboard.model.ReviewTaskDetailResponse;
 import com.vemo.codereview.dashboard.model.ReviewTaskPageResponse;
 import com.vemo.codereview.dashboard.model.ReviewTaskQueryRequest;
 import com.vemo.codereview.dashboard.model.ScoreStatsResponse;
+import com.vemo.codereview.project.service.ProjectBranchReviewPolicy;
 import com.vemo.codereview.project.service.ProjectPermissionService;
 import com.vemo.codereview.review.entity.CodeReviewCommentEntity;
 import com.vemo.codereview.review.entity.CodeReviewCommentCodeSnapshotEntity;
@@ -58,6 +59,7 @@ public class DashboardQueryService {
     private final ReviewCommentStoreMapper codeReviewCommentMapper;
     private final ReviewCommentCodeSnapshotMapper codeSnapshotMapper;
     private final ProjectPermissionService projectPermissionService;
+    private final ProjectBranchReviewPolicy branchPolicy;
     private final ProjectProfileMapper projectProfileMapper;
     private final UserProjectRelMapper userProjectRelMapper;
     private final UserMapper userMapper;
@@ -70,6 +72,7 @@ public class DashboardQueryService {
         ReviewCommentStoreMapper codeReviewCommentMapper,
         ReviewCommentCodeSnapshotMapper codeSnapshotMapper,
         ProjectPermissionService projectPermissionService,
+        ProjectBranchReviewPolicy branchPolicy,
         ProjectProfileMapper projectProfileMapper,
         UserProjectRelMapper userProjectRelMapper,
         UserMapper userMapper,
@@ -80,6 +83,7 @@ public class DashboardQueryService {
         this.codeReviewCommentMapper = codeReviewCommentMapper;
         this.codeSnapshotMapper = codeSnapshotMapper;
         this.projectPermissionService = projectPermissionService;
+        this.branchPolicy = branchPolicy;
         this.projectProfileMapper = projectProfileMapper;
         this.userProjectRelMapper = userProjectRelMapper;
         this.userMapper = userMapper;
@@ -114,10 +118,14 @@ public class DashboardQueryService {
         List<CodeReviewTaskEntity> tasks = page.getRecords();
         Map<Long, CodeReviewEventEntity> eventMap = buildEventMap(tasks);
         Map<Long, CodeReviewResultEntity> resultMap = buildResultMap(tasks);
+        Map<Long, ProjectProfileEntity> projects = loadReviewScopes(tasks);
 
         List<ReviewTaskPageResponse.Item> records = new ArrayList<ReviewTaskPageResponse.Item>();
         for (CodeReviewTaskEntity task : tasks) {
-            records.add(buildReviewTaskItem(task, eventMap.get(task.getEventId()), resultMap.get(task.getId())));
+            CodeReviewEventEntity event = eventMap.get(task.getEventId());
+            ReviewTaskPageResponse.Item item = buildReviewTaskItem(task, event, resultMap.get(task.getId()));
+            item.setManualRetryAllowed(branchPolicy.canManualRetry(projects.get(task.getProjectId()), event, task));
+            records.add(item);
         }
 
         ReviewTaskPageResponse response = new ReviewTaskPageResponse();
@@ -728,6 +736,24 @@ public class DashboardQueryService {
             return user.getDisplayName();
         }
         return user.getUsername();
+    }
+
+    private Map<Long, ProjectProfileEntity> loadReviewScopes(List<CodeReviewTaskEntity> tasks) {
+        Set<Long> ids = new HashSet<Long>();
+        for (CodeReviewTaskEntity task : tasks) {
+            if (task.getProjectId() != null) {
+                ids.add(task.getProjectId());
+            }
+        }
+        if (ids.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Long, ProjectProfileEntity> projects = new HashMap<Long, ProjectProfileEntity>();
+        for (ProjectProfileEntity project : projectProfileMapper.selectList(new QueryWrapper<ProjectProfileEntity>()
+            .select("id", "active", "ai_review_enabled", "review_branches", "excluded_review_branches").in("id", ids))) {
+            projects.put(project.getId(), project);
+        }
+        return projects;
     }
 
     private Map<Long, CodeReviewEventEntity> buildEventMap(List<CodeReviewTaskEntity> tasks) {

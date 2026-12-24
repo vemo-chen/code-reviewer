@@ -5,16 +5,14 @@ import com.vemo.codereview.common.exception.DomainException;
 import com.vemo.codereview.common.service.IdempotencyService;
 import com.vemo.codereview.dashboard.entity.ProjectProfileEntity;
 import com.vemo.codereview.platform.gitlab.service.GitLabCommentPublisher;
-import com.vemo.codereview.project.service.ProjectConfigService;
+import com.vemo.codereview.project.service.GitLabRepositoryService;
 import com.vemo.codereview.project.service.ProjectBranchReviewPolicy;
 import com.vemo.codereview.review.entity.CodeReviewEventEntity;
 import com.vemo.codereview.review.entity.CodeReviewResultEntity;
 import com.vemo.codereview.review.entity.CodeReviewTaskEntity;
-import com.vemo.codereview.review.mapper.ReviewEventStoreMapper;
 import com.vemo.codereview.review.mapper.ReviewResultStoreMapper;
 import com.vemo.codereview.review.mapper.ReviewTaskStoreMapper;
-import com.vemo.codereview.review.model.ReviewEventLifecycle;
-import com.vemo.codereview.review.model.ReviewTaskLifecycle;
+import com.vemo.codereview.review.service.ReviewOutputPolicy;
 import com.vemo.codereview.review.service.ReviewStateService;
 import com.vemo.codereview.webhook.model.GitLabWebhookPayload;
 import com.vemo.codereview.webhook.model.MergePushCorrelationResult;
@@ -24,193 +22,117 @@ import com.vemo.codereview.webhook.support.GitLabWebhookEventNormalizer;
 import java.util.Date;
 import java.util.List;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.dao.DuplicateKeyException;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 @Slf4j
 @Service
+@RequiredArgsConstructor
 public class GitLabWebhookHandlerService {
 
     private final GitLabWebhookEventNormalizer gitLabWebhookEventNormalizer;
-    private final IdempotencyService idempotencyService;
-    private final ReviewEventStoreMapper codeReviewEventMapper;
+    private final IdempotencyService idempotency;
     private final ReviewTaskStoreMapper codeReviewTaskMapper;
     private final ReviewResultStoreMapper codeReviewResultMapper;
     private final ReviewStateService reviewStateService;
-    private final ProjectConfigService projectConfigService;
+    private final GitLabRepositoryService repositories;
     private final MergeRequestEventService mergeRequestEventService;
     private final MergePushCorrelationService mergePushCorrelationService;
     private final GitLabCommentPublisher gitLabCommentPublisher;
     private final ProjectBranchReviewPolicy projectBranchReviewPolicy;
 
-    public GitLabWebhookHandlerService(
-        GitLabWebhookEventNormalizer gitLabWebhookEventNormalizer,
-        IdempotencyService idempotencyService,
-        ReviewEventStoreMapper codeReviewEventMapper,
-        ReviewTaskStoreMapper codeReviewTaskMapper,
-        ReviewResultStoreMapper codeReviewResultMapper,
-        ReviewStateService reviewStateService,
-        ProjectConfigService projectConfigService,
-        MergeRequestEventService mergeRequestEventService,
-        MergePushCorrelationService mergePushCorrelationService,
-        GitLabCommentPublisher gitLabCommentPublisher,
-        ProjectBranchReviewPolicy projectBranchReviewPolicy) {
-        this.gitLabWebhookEventNormalizer = gitLabWebhookEventNormalizer;
-        this.idempotencyService = idempotencyService;
-        this.codeReviewEventMapper = codeReviewEventMapper;
-        this.codeReviewTaskMapper = codeReviewTaskMapper;
-        this.codeReviewResultMapper = codeReviewResultMapper;
-        this.reviewStateService = reviewStateService;
-        this.projectConfigService = projectConfigService;
-        this.mergeRequestEventService = mergeRequestEventService;
-        this.mergePushCorrelationService = mergePushCorrelationService;
-        this.gitLabCommentPublisher = gitLabCommentPublisher;
-        this.projectBranchReviewPolicy = projectBranchReviewPolicy;
-    }
-
-    @Transactional(rollbackFor = Exception.class)
     public void handleWebhook(String token, GitLabWebhookPayload payload) {
-        long startNs = System.nanoTime();
-        validateToken(token, payload);
-        if (payload == null || payload.getObjectKind() == null) {
-            throw new DomainException("UNSUPPORTED_EVENT", "GitLab webhook payload is invalid");
+        if (payload == null || payload.getProject() == null) {
+            throw new DomainException("INVALID_TOKEN", "Invalid GitLab webhook token");
         }
-        log.info("webhook validated. eventType={}, projectId={}, elapsedMs={}",
-            payload.getObjectKind(),
-            payload.getProject() == null ? null : payload.getProject().getId(),
-            elapsedMs(startNs));
+        Long id = payload.getProject().getId();
+        String url = payload.getProject().getWebUrl();
+        List<ProjectProfileEntity> verified = repositories.authenticate(id, url, token);
+        String origin = GitLabRepositoryService.origin(verified.get(0));
+        repositories.prepare(origin, id);
+        Runnable publish = repositories.write(() -> route(payload,
+            repositories.authenticateLocked(origin, id, token, !StringUtils.hasText(url))));
+        if (publish != null) {
+            try {
+                publish.run();
+            } catch (RuntimeException failure) {
+                log.warn("Merge note failed after commit. gitlabProjectId={}, errorType={}", id,
+                    failure.getClass().getSimpleName());
+            }
+        }
+    }
 
-        if ("merge_request".equals(payload.getObjectKind())) {
-            StandardReviewEvent event = gitLabWebhookEventNormalizer.normalizeMergeRequest(payload);
-            log.info("webhook normalized. eventType={}, idempotentKey={}, elapsedMs={}",
-                payload.getObjectKind(), event.getIdempotentKey(), elapsedMs(startNs));
-            ProjectProfileEntity project = resolveManagedProject(event, startNs);
-            if (project == null || !Boolean.TRUE.equals(project.getActive())
-                || !Boolean.TRUE.equals(project.getAiReviewEnabled())
-                || !projectBranchReviewPolicy.isAllowed(project, event.getSubmitBranch())) {
-                createIgnoredEvent(event);
-                return;
-            }
-            mergeRequestEventService.handle(event, project);
-            return;
+    private Runnable route(GitLabWebhookPayload payload, List<ProjectProfileEntity> candidates) {
+        boolean mr = "merge_request".equals(payload.getObjectKind());
+        StandardReviewEvent event;
+        if (mr && payload.getObjectAttributes() != null && payload.getObjectAttributes().getId() != null
+            && payload.getObjectAttributes().getIid() != null && StringUtils.hasText(payload.getObjectAttributes().getTargetBranch())) {
+            event = gitLabWebhookEventNormalizer.normalizeMergeRequest(payload);
+        } else if ("push".equals(payload.getObjectKind())) {
+            event = gitLabWebhookEventNormalizer.normalizePush(payload);
+        } else {
+            throw new DomainException("UNSUPPORTED_EVENT", "Invalid GitLab event");
         }
-        if ("push".equals(payload.getObjectKind())) {
-            StandardReviewEvent event = gitLabWebhookEventNormalizer.normalizePush(payload);
-            log.info("webhook normalized. eventType={}, idempotentKey={}, elapsedMs={}",
-                payload.getObjectKind(), event.getIdempotentKey(), elapsedMs(startNs));
-            ProjectProfileEntity project = resolveManagedProject(event, startNs);
-            if (isDeletedBranch(payload) || isEmptyNewBranch(payload)) {
-                createIgnoredEvent(event);
-                log.info("webhook push ignored. idempotentKey={}, elapsedMs={}",
-                    event.getIdempotentKey(), elapsedMs(startNs));
-                return;
-            }
-            if (project != null) {
-                MergePushCorrelationResult correlation = mergePushCorrelationService.correlate(payload, project);
-                MergePushDecision decision = correlation.getDecision();
-                if (decision == MergePushDecision.SKIP_ALREADY_REVIEWED) {
-                    boolean firstDelivery = createIgnoredEvent(event);
-                    if (firstDelivery && Boolean.TRUE.equals(project.getGitlabNoteEnabled())) {
-                        publishMergedMrCommit(project, event, payload, correlation.getReviewedMrTaskId());
-                    }
-                    log.info("webhook push ignored by merge correlation. decision={}, idempotentKey={}, elapsedMs={}",
-                        decision, event.getIdempotentKey(), elapsedMs(startNs));
-                    return;
+        ProjectProfileEntity project = null;
+        for (ProjectProfileEntity candidate : candidates) {
+            if (projectBranchReviewPolicy.isAllowed(candidate, event.getSubmitBranch())) {
+                if (project != null) {
+                    log.error("Ambiguous GitLab branch ownership. projectIds={},{}", project.getId(), candidate.getId());
+                    throw new DomainException("AMBIGUOUS_BRANCH", "Ambiguous branch ownership");
                 }
-                if (decision == MergePushDecision.IGNORE_NO_CODE) {
-                    createIgnoredEvent(event);
-                    log.info("webhook push ignored by merge correlation. decision={}, idempotentKey={}, elapsedMs={}",
-                        decision, event.getIdempotentKey(), elapsedMs(startNs));
-                    return;
-                }
+                project = candidate;
             }
-            handleEvent(event, "PUSH_REVIEW", startNs, project);
-            return;
         }
-        throw new DomainException("UNSUPPORTED_EVENT", "Only merge_request and push events are supported");
-    }
-
-    private void handleEvent(StandardReviewEvent event, String taskType, long webhookStartNs) {
-        handleEvent(event, taskType, webhookStartNs, null);
-    }
-
-    private void handleEvent(StandardReviewEvent event, String taskType, long webhookStartNs,
-                             ProjectProfileEntity resolvedProject) {
-        if (isDuplicateEvent(event.getIdempotentKey())) {
-            log.info("webhook ignored as duplicate. idempotentKey={}, elapsedMs={}",
-                event.getIdempotentKey(), elapsedMs(webhookStartNs));
-            return;
-        }
-        ProjectProfileEntity project = resolvedProject == null ? resolveManagedProject(event, webhookStartNs)
-            : resolvedProject;
-        if (project == null) {
-            createIgnoredEvent(event);
-            log.info("webhook ignored because project not found. idempotentKey={}, elapsedMs={}",
-                event.getIdempotentKey(), elapsedMs(webhookStartNs));
-            return;
-        }
-        bindProjectContext(event, project);
-        if (!Boolean.TRUE.equals(project.getActive()) || !Boolean.TRUE.equals(project.getAiReviewEnabled())) {
-            createIgnoredEvent(event);
-            log.info("webhook ignored because project disabled. projectId={}, active={}, aiReviewEnabled={}, elapsedMs={}",
-                project.getId(), project.getActive(), project.getAiReviewEnabled(), elapsedMs(webhookStartNs));
-            return;
-        }
-        if (!projectBranchReviewPolicy.isAllowed(project, event.getSubmitBranch())) {
-            createIgnoredEvent(event);
-            log.info("webhook ignored because branch is not configured for review. projectId={}, branch={}, reviewBranches={}, excludedReviewBranches={}, elapsedMs={}",
-                project.getId(), event.getSubmitBranch(), project.getReviewBranches(), project.getExcludedReviewBranches(), elapsedMs(webhookStartNs));
-            return;
-        }
-        createReviewTask(event, taskType, webhookStartNs);
-    }
-
-    private ProjectProfileEntity resolveManagedProject(StandardReviewEvent event, long webhookStartNs) {
-        if (event == null) {
+        if (mr) {
+            mergeRequestEventService.handle(candidates, project, event);
             return null;
         }
-        Long gitLabProjectId = event.getProjectId();
-        ProjectProfileEntity project = projectConfigService.findByGitLabProjectId(gitLabProjectId);
-        log.info("webhook project lookup finished. gitlabProjectId={}, matchedProjectId={}, elapsedMs={}",
-            gitLabProjectId, project == null ? null : project.getId(), elapsedMs(webhookStartNs));
-        if (project != null) {
-            bindProjectContext(event, project);
+        if (project == null) {
+            log.info("No branch owner. gitlabProjectId={}, type={}", payload.getProject().getId(), event.getEventType());
+            return null;
         }
-        return project;
+        return routePush(payload, project, event);
     }
 
-    private void bindProjectContext(StandardReviewEvent event, ProjectProfileEntity project) {
-        if (event == null || project == null) {
-            return;
+    private Runnable routePush(GitLabWebhookPayload payload, ProjectProfileEntity project, StandardReviewEvent event) {
+        Date now = new Date();
+        CodeReviewEventEntity stored = gitLabWebhookEventNormalizer.newEvent(event, project, now);
+        if (!idempotency.insertPushIfAbsent(stored, event.getIdempotentKey())) {
+            log.info("Duplicate push. projectId={}", project.getId());
+            return null;
         }
-        event.setProjectId(project.getId());
-        if (StringUtils.hasText(project.getProjectName())) {
-            event.setProjectName(project.getProjectName());
+        if (!Boolean.TRUE.equals(project.getActive()) || !Boolean.TRUE.equals(project.getAiReviewEnabled())
+            || isDeletedBranch(payload) || isEmptyNewBranch(payload)) {
+            reviewStateService.markEventIgnored(stored);
+            return null;
         }
-    }
 
-    private boolean createIgnoredEvent(StandardReviewEvent event) {
-        CodeReviewEventEntity eventEntity = buildEventEntity(event, new Date());
-        try {
-            codeReviewEventMapper.insert(eventEntity);
-        } catch (DuplicateKeyException ex) {
-            return false;
+        MergePushCorrelationResult correlation = mergePushCorrelationService.correlate(payload, project);
+        if (correlation.getDecision() == MergePushDecision.CREATE_PUSH_REVIEW) {
+            reviewStateService.createPendingTask(stored, "PUSH_REVIEW", event.getTargetId(), event.getTargetTitle(), now);
+            return null;
         }
-        reviewStateService.markEventIgnored(eventEntity);
-        return true;
+        reviewStateService.markEventIgnored(stored);
+        if (correlation.getDecision() == MergePushDecision.SKIP_ALREADY_REVIEWED
+            && Boolean.TRUE.equals(project.getGitlabNoteEnabled())) {
+            return () -> publishMergedMrCommit(project, event, payload, correlation.getReviewedMrTaskId());
+        }
+        return null;
     }
 
     private void publishMergedMrCommit(ProjectProfileEntity project, StandardReviewEvent event,
                                        GitLabWebhookPayload payload, Long reviewedMrTaskId) {
-        if (reviewedMrTaskId == null) {
-            log.warn("merge commit note skipped because reviewed MR task id is missing. mergeSha={}",
-                payload == null ? null : payload.getAfter());
+        ProjectProfileEntity current = repositories.currentProject(project.getId());
+        if (reviewedMrTaskId == null || !ReviewOutputPolicy.canPublishGitLab(project, current)
+            || !Boolean.TRUE.equals(current.getAiReviewEnabled())
+            || !projectBranchReviewPolicy.isAllowed(current, event.getSubmitBranch())
+            || !reviewedMrTaskId.equals(mergePushCorrelationService.correlate(payload, current).getReviewedMrTaskId())) {
+            log.info("Merge note skipped after routing changed. projectId={}", project.getId());
             return;
         }
         CodeReviewTaskEntity task = codeReviewTaskMapper.selectById(reviewedMrTaskId);
-        if (task == null) {
+        if (task == null || !"SUCCESS".equals(task.getStatus()) || !project.getId().equals(task.getProjectId())) {
             log.warn("merge commit note skipped because MR task is missing. taskId={}, mergeSha={}",
                 reviewedMrTaskId, payload == null ? null : payload.getAfter());
             return;
@@ -234,93 +156,6 @@ public class GitLabWebhookHandlerService {
             project.getGitlabWebhookToken());
     }
 
-    private void createReviewTask(StandardReviewEvent event, String taskType, long webhookStartNs) {
-        Date now = new Date();
-        CodeReviewEventEntity eventEntity = buildEventEntity(event, now);
-        try {
-            codeReviewEventMapper.insert(eventEntity);
-        } catch (DuplicateKeyException ex) {
-            log.info("webhook event insert duplicated. idempotentKey={}, elapsedMs={}",
-                event.getIdempotentKey(), elapsedMs(webhookStartNs));
-            return;
-        }
-        log.info("review event inserted. eventId={}, taskType={}, elapsedMs={}",
-            eventEntity.getId(), taskType, elapsedMs(webhookStartNs));
-
-        CodeReviewTaskEntity taskEntity = new CodeReviewTaskEntity();
-        taskEntity.setEventId(eventEntity.getId());
-        taskEntity.setTaskType(taskType);
-        taskEntity.setSourcePlatform(event.getSourcePlatform());
-        taskEntity.setProjectId(event.getProjectId());
-        taskEntity.setTargetId(event.getTargetId());
-        taskEntity.setTargetTitle(event.getTargetTitle());
-        taskEntity.setStatus(ReviewTaskLifecycle.PENDING.name());
-        taskEntity.setRetryCount(0);
-        taskEntity.setCreatedAt(now);
-        taskEntity.setUpdatedAt(now);
-        codeReviewTaskMapper.insert(taskEntity);
-        reviewStateService.markEventTaskCreated(eventEntity);
-        log.info("review task created. eventId={}, taskId={}, taskType={}, elapsedMs={}",
-            eventEntity.getId(), taskEntity.getId(), taskType, elapsedMs(webhookStartNs));
-        log.info("review task persisted for database polling. taskId={}, elapsedMs={}",
-            taskEntity.getId(), elapsedMs(webhookStartNs));
-    }
-
-    private CodeReviewEventEntity buildEventEntity(StandardReviewEvent event, Date now) {
-        CodeReviewEventEntity eventEntity = new CodeReviewEventEntity();
-        eventEntity.setSourcePlatform(event.getSourcePlatform());
-        eventEntity.setEventType(event.getEventType());
-        eventEntity.setProjectId(event.getProjectId());
-        eventEntity.setProjectName(event.getProjectName());
-        eventEntity.setObjectId(event.getObjectId());
-        eventEntity.setObjectType(event.getObjectType());
-        eventEntity.setOperatorId(event.getOperatorId());
-        eventEntity.setOperatorName(event.getOperatorName());
-        eventEntity.setSubmitBranch(event.getSubmitBranch());
-        eventEntity.setSubmitTime(event.getSubmitTime());
-        eventEntity.setMrState(event.getMrState());
-        eventEntity.setMrHeadSha(event.getMrHeadSha());
-        eventEntity.setMergedSha(event.getMergedSha());
-        eventEntity.setIdempotentKey(event.getIdempotentKey());
-        eventEntity.setPayloadJson(event.getPayloadJson());
-        eventEntity.setStatus(ReviewEventLifecycle.RECEIVED.name());
-        eventEntity.setCreatedAt(now);
-        eventEntity.setUpdatedAt(now);
-        return eventEntity;
-    }
-
-    private boolean isDuplicateEvent(String idempotentKey) {
-        QueryWrapper<CodeReviewEventEntity> wrapper = new QueryWrapper<CodeReviewEventEntity>();
-        wrapper.eq("idempotent_key", idempotentKey);
-        Long count = codeReviewEventMapper.selectCount(wrapper);
-        if (count != null && count > 0) {
-            return true;
-        }
-        return !idempotencyService.tryAcquire(idempotentKey);
-    }
-
-    private void validateToken(String token, GitLabWebhookPayload payload) {
-        String expectedToken = resolveExpectedToken(payload);
-        if (!StringUtils.hasText(expectedToken) || token == null || !token.equals(expectedToken)) {
-            throw new DomainException("INVALID_TOKEN", "Invalid GitLab webhook token");
-        }
-    }
-
-    private String resolveExpectedToken(GitLabWebhookPayload payload) {
-        Long gitLabProjectId = payload == null || payload.getProject() == null ? null : payload.getProject().getId();
-        if (gitLabProjectId == null) {
-            return null;
-        }
-        ProjectProfileEntity project = projectConfigService.findByGitLabProjectId(gitLabProjectId);
-        if (project == null) {
-            return null;
-        }
-        if (StringUtils.hasText(project.getGitlabWebhookToken())) {
-            return project.getGitlabWebhookToken().trim();
-        }
-        return null;
-    }
-
     private boolean isDeletedBranch(GitLabWebhookPayload payload) {
         return isZeroSha(payload.getAfter());
     }
@@ -333,7 +168,4 @@ public class GitLabWebhookHandlerService {
         return StringUtils.hasText(sha) && sha.trim().matches("0+");
     }
 
-    private long elapsedMs(long startNs) {
-        return (System.nanoTime() - startNs) / 1_000_000L;
-    }
 }

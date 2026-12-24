@@ -16,6 +16,7 @@ export interface ProjectUpsertPayload {
   sourcePlatform: string;
   gitlabProjectUrl: string;
   gitlabWebhookToken?: string;
+  repositoryWebhookSecret?: string;
   reviewBranches?: string;
   excludedReviewBranches?: string;
   ownerUserId?: number | null;
@@ -34,7 +35,8 @@ export interface ProjectUpsertPayload {
 
 export interface GitLabProjectTestPayload {
   gitlabProjectUrl: string;
-  gitlabWebhookToken: string;
+  projectId?: number;
+  gitlabWebhookToken?: string;
 }
 
 export interface GitLabProjectTestResponse {

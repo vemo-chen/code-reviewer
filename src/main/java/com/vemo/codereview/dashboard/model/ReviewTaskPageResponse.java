@@ -25,6 +25,7 @@ public class ReviewTaskPageResponse {
         private String targetTitle;
         private String submitBranch;
         private String status;
+        private boolean manualRetryAllowed;
         private String fixStatus;
         private Integer retryCount;
         private String operatorName;

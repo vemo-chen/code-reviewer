@@ -62,10 +62,11 @@ npm run dev
 - GitLab 请求超时时间
 - 审查规则文件路径
 
-项目级敏感信息在管理界面中维护：新建项目时填写 GitLab URL 和 Token；启用 AI 审查时选择模型；启用企业微信通知时填写项目级 Webhook。仓库中只应保留示例配置，真实密码、Token、Webhook URL、证书和私钥不要提交。
+项目级敏感信息在管理界面中维护：新建项目时填写 GitLab URL 和本项目 API 凭据，同仓共用独立的 Webhook 密钥；启用 AI 审查时选择模型；启用企业微信通知时填写项目级 Webhook。仓库中只应保留示例配置，真实密码、Token、Webhook URL、证书和私钥不要提交。
 
 ### 文档
 
+- [同仓分支隔离与升级 / Shared repository migration](docs/shared-repository.md)
 - [GitLab Webhook API](docs/api/gitlab-webhook.md)
 - [Project API](docs/api/projects.md)
 - [Dashboard API](docs/api/dashboard.md)
@@ -142,10 +143,11 @@ The application can be configured with files or environment variables for basic 
 - GitLab request timeouts
 - Review rule file path
 
-Project-level secrets are maintained in the web console: GitLab URL and token when creating a project, model configuration for AI review, and a project-level WeCom webhook when notification is enabled. Only example configuration should be committed. Real passwords, tokens, webhook URLs, certificates, and private keys should not be committed.
+Project-level secrets are maintained in the web console: GitLab URL and API token per project, one independent inbound Webhook secret per repository, model configuration for AI review, and a project-level WeCom webhook when notification is enabled. Only example configuration should be committed. Real passwords, tokens, webhook URLs, certificates, and private keys should not be committed.
 
 ### Documentation
 
+- [同仓分支隔离与升级 / Shared repository migration](docs/shared-repository.md)
 - [GitLab Webhook API](docs/api/gitlab-webhook.md)
 - [Project API](docs/api/projects.md)
 - [Dashboard API](docs/api/dashboard.md)

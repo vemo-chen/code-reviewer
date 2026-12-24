@@ -19,15 +19,14 @@ public class IdempotencyKeyBuilder {
 
     public String buildForPush(GitLabWebhookPayload payload) {
         String canonical = payload.getProject().getId() + "\n"
-            + normalizeBranch(payload.getRef()) + "\n"
+            + GitLabWebhookPayload.branchName(payload.getRef() == null ? "" : payload.getRef().trim()) + "\n"
             + normalizeSha(payload.getBefore()) + "\n"
             + normalizeSha(payload.getAfter());
         return "gitlab-push-" + sha256Hex(canonical);
     }
 
-    private String normalizeBranch(String ref) {
-        String normalized = ref == null ? "" : ref.trim();
-        return normalized.startsWith("refs/heads/") ? normalized.substring("refs/heads/".length()) : normalized;
+    public String buildForManualCommit(Long projectId, String branch, String sha) {
+        return "manual-" + projectId + "-push-" + sha256Hex(branch + "\n" + normalizeSha(sha));
     }
 
     private String normalizeSha(String sha) {

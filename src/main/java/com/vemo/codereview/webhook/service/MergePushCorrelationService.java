@@ -28,13 +28,14 @@ public class MergePushCorrelationService {
     }
 
     public MergePushCorrelationResult correlate(GitLabWebhookPayload push, ProjectProfileEntity project) {
-        String branch = branch(push.getRef());
+        String branch = GitLabWebhookPayload.branchName(push.getRef());
         List<CodeReviewEventEntity> events = eventMapper.selectList(new QueryWrapper<CodeReviewEventEntity>()
             .eq("project_id", project.getId()).eq("object_type", "merge_request").eq("submit_branch", branch)
             .orderByDesc("updated_at"));
         boolean correlatedToUnsuccessful = false;
         if (events != null) for (CodeReviewEventEntity event : events) {
-            if (!hasEvidence(push, event)) continue;
+            if ("SUPERSEDED".equals(event.getMrState()) || !java.util.Objects.equals(branch, event.getSubmitBranch())
+                || !hasEvidence(push, event)) continue;
             CodeReviewTaskEntity task = taskMapper.selectOne(new QueryWrapper<CodeReviewTaskEntity>()
                 .eq("event_id", event.getId()).last("limit 1"));
             if (task != null && "MR_REVIEW".equals(task.getTaskType()) && "SUCCESS".equals(task.getStatus())
@@ -78,6 +79,5 @@ public class MergePushCorrelationService {
         return true;
     }
 
-    private String branch(String ref) { return ref != null && ref.startsWith("refs/heads/") ? ref.substring(11) : ref; }
     private boolean equals(String left, String right) { return StringUtils.hasText(left) && left.equals(right); }
 }

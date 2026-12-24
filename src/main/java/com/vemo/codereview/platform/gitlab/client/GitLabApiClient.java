@@ -243,7 +243,6 @@ public class GitLabApiClient {
                     "GITLAB_API_ERROR",
                     "GitLab API request failed. url=" + request.url()
                         + ", status=" + response.code()
-                        + ", body=" + (response.body() == null ? "" : response.body().string())
                 );
             }
             if (response.body() == null) {
@@ -257,7 +256,6 @@ public class GitLabApiClient {
                     "GITLAB_RESPONSE_PARSE_ERROR",
                     "Failed to parse GitLab API response. url=" + request.url()
                         + ", status=" + response.code()
-                        + ", body=" + abbreviate(body)
                 );
             }
         } catch (IOException ex) {
@@ -273,7 +271,6 @@ public class GitLabApiClient {
                     "GITLAB_API_ERROR",
                     "GitLab API request failed. url=" + request.url()
                         + ", status=" + response.code()
-                        + ", body=" + (response.body() == null ? "" : response.body().string())
                 );
             }
             if (response.body() == null) {
@@ -288,7 +285,6 @@ public class GitLabApiClient {
                     "GITLAB_RESPONSE_PARSE_ERROR",
                     "Failed to parse GitLab API response. url=" + request.url()
                         + ", status=" + response.code()
-                        + ", body=" + abbreviate(body)
                 );
             }
         } catch (IOException ex) {
@@ -302,7 +298,7 @@ public class GitLabApiClient {
             return Integer.parseInt(nextPage.trim());
         } catch (NumberFormatException ex) {
             throw new DomainException("GITLAB_RESPONSE_PARSE_ERROR",
-                "Failed to parse GitLab pagination header. url=" + requestUrl + ", nextPage=" + nextPage);
+                "Failed to parse GitLab pagination header. url=" + requestUrl);
         }
     }
 
@@ -327,7 +323,6 @@ public class GitLabApiClient {
                     "GITLAB_API_ERROR",
                     "GitLab API request failed. url=" + request.url()
                         + ", status=" + response.code()
-                        + ", body=" + (response.body() == null ? "" : response.body().string())
                 );
             }
             if (response.body() == null) {
@@ -344,7 +339,9 @@ public class GitLabApiClient {
         if (!StringUtils.hasText(baseUrl)) {
             throw new DomainException("GITLAB_BASE_URL_MISSING", "GitLab base URL is required");
         }
-        return normalizeBaseUrl(baseUrl);
+        String origin = normalizeBaseUrl(baseUrl);
+        gitLabProperties.requireTrustedOrigin(origin);
+        return origin;
     }
 
     private String normalizeBaseUrl(String baseUrl) {
@@ -375,6 +372,9 @@ public class GitLabApiClient {
         if (!StringUtils.hasText(token)) {
             throw new DomainException("GITLAB_TOKEN_REQUIRED", "GitLab token is required");
         }
+        if (!token.trim().matches("[!-~]+") || token.trim().length() > 255) {
+            throw new DomainException("GITLAB_TOKEN_INVALID", "GitLab API 凭据格式无效。");
+        }
         return token.trim();
     }
 
@@ -382,20 +382,11 @@ public class GitLabApiClient {
         int connectTimeoutMs = gitLabProperties.getConnectTimeoutMs() <= 0 ? 5000 : gitLabProperties.getConnectTimeoutMs();
         int readTimeoutMs = gitLabProperties.getReadTimeoutMs() <= 0 ? 15000 : gitLabProperties.getReadTimeoutMs();
         return new OkHttpClient.Builder()
+            .followRedirects(false)
             .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
             .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
             .build();
-    }
-
-    private String abbreviate(String body) {
-        if (body == null) {
-            return "";
-        }
-        if (body.length() <= 500) {
-            return body;
-        }
-        return body.substring(0, 500) + "...";
     }
 
     private static class BranchPage {

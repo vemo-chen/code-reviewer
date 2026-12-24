@@ -16,6 +16,7 @@ import com.vemo.codereview.project.model.ProjectDetailResponse;
 import com.vemo.codereview.project.model.ProjectPageResponse;
 import com.vemo.codereview.project.model.ProjectQueryRequest;
 import com.vemo.codereview.project.model.ProjectUpsertRequest;
+import com.vemo.codereview.project.model.GitLabProjectTestRequest;
 import com.vemo.codereview.projecttemplate.entity.ProjectTemplateEntity;
 import com.vemo.codereview.projecttemplate.mapper.ProjectTemplateMapper;
 import com.vemo.codereview.review.service.ProjectCustomReviewBatchService;
@@ -27,16 +28,21 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.StringUtils;
 
 @Service
+@RequiredArgsConstructor
 public class ProjectService {
 
+    private final GitLabRepositoryService repositories;
+    private final ProjectBranchReviewPolicy branchPolicy;
     private final ProjectProfileMapper projectProfileMapper;
     private final GitLabProjectResolver gitLabProjectResolver;
     private final CurrentUserService currentUserService;
@@ -47,78 +53,87 @@ public class ProjectService {
     private final ProjectTemplateMapper projectTemplateMapper;
     private final ProjectCustomReviewBatchService projectCustomReviewBatchService;
 
-    public ProjectService(
-        ProjectProfileMapper projectProfileMapper,
-        GitLabProjectResolver gitLabProjectResolver,
-        CurrentUserService currentUserService,
-        ProjectPermissionService projectPermissionService,
-        UserMapper userMapper,
-        UserProjectRelMapper userProjectRelMapper,
-        LlmModelService llmModelService,
-        ProjectTemplateMapper projectTemplateMapper,
-        ProjectCustomReviewBatchService projectCustomReviewBatchService) {
-        this.projectProfileMapper = projectProfileMapper;
-        this.gitLabProjectResolver = gitLabProjectResolver;
-        this.currentUserService = currentUserService;
-        this.projectPermissionService = projectPermissionService;
-        this.userMapper = userMapper;
-        this.userProjectRelMapper = userProjectRelMapper;
-        this.llmModelService = llmModelService;
-        this.projectTemplateMapper = projectTemplateMapper;
-        this.projectCustomReviewBatchService = projectCustomReviewBatchService;
-    }
-
-    @Transactional(rollbackFor = Exception.class)
     public ProjectDetailResponse create(ProjectUpsertRequest request) {
         validateRequest(request);
         Long currentUserId = currentUserService.requireCurrentUserId();
         boolean admin = currentUserService.isAdmin();
 
-        Long ownerUserId = resolveCreateOwnerUserId(request, currentUserId, admin);
+        Long ownerUserId = admin ? requireOwner(request) : currentUserId;
         List<Long> memberUserIds = normalizeMemberUserIds(request.getMemberUserIds(), ownerUserId, admin ? null : currentUserId);
         validateProjectParticipants(ownerUserId, memberUserIds);
 
         Date now = new Date();
         ProjectProfileEntity entity = new ProjectProfileEntity();
         entity.setProjectKey(buildProjectKey());
-        applyRequest(entity, request);
+        applyRequest(entity, request, resolveProject(request.getGitlabProjectUrl(), request.getGitlabWebhookToken()));
         entity.setOwnerUserId(ownerUserId);
         entity.setCreatedAt(now);
         entity.setUpdatedAt(now);
-        projectProfileMapper.insert(entity);
-        syncProjectMembers(entity.getId(), memberUserIds);
-        llmModelService.requireProjectModelUsable(entity.getId(), request.getLlmModelId());
-        entity.setLlmModelId(request.getLlmModelId());
-        projectProfileMapper.updateById(entity);
-        return toResponse(entity);
+        repositories.prepare(GitLabRepositoryService.origin(entity), entity.getGitlabProjectId());
+        return repositories.write(() -> {
+            repositories.validate(entity, request.getRepositoryWebhookSecret(), admin);
+            projectProfileMapper.insert(entity);
+            syncProjectMembers(entity.getId(), memberUserIds);
+            llmModelService.requireProjectModelUsable(entity.getId(), request.getLlmModelId());
+            return toResponse(entity);
+        });
     }
 
-    @Transactional(rollbackFor = Exception.class)
     public ProjectDetailResponse update(Long id, ProjectUpsertRequest request) {
-        validateRequest(request);
-        ProjectProfileEntity entity = projectProfileMapper.selectById(id);
-        if (entity == null) {
-            throw new DomainException("PROJECT_NOT_FOUND", "Project not found");
+        ProjectProfileEntity snapshot = managedProject(id);
+        if (request == null) {
+            throw new DomainException("PROJECT_REQUIRED", "Project request is required");
         }
-        requireProjectManager(entity);
+        if (!StringUtils.hasText(request.getGitlabWebhookToken())) {
+            request.setGitlabWebhookToken(savedToken(snapshot, request.getGitlabProjectUrl()));
+        }
+        GitLabProjectPayload target = resolveProject(request.getGitlabProjectUrl(), request.getGitlabWebhookToken());
+        repositories.prepareExisting(snapshot);
+        repositories.prepare(GitLabProjectResolver.origin(target.getWebUrl()), target.getId());
+        return repositories.write(() -> updateLocked(snapshot, request, target));
+    }
 
-        Long ownerUserId = resolveUpdateOwnerUserId(request);
+    private ProjectDetailResponse updateLocked(ProjectProfileEntity snapshot, ProjectUpsertRequest request,
+                                               GitLabProjectPayload target) {
+        Long id = snapshot.getId();
+        ProjectProfileEntity entity = lockManagedProject(snapshot, target);
+        if (request.getReviewBranches() == null) {
+            request.setReviewBranches(entity.getReviewBranches());
+        }
+        if (request.getExcludedReviewBranches() == null) {
+            request.setExcludedReviewBranches(entity.getExcludedReviewBranches());
+        }
+        if (!StringUtils.hasText(request.getWecomWebhookUrl())) {
+            request.setWecomWebhookUrl(entity.getWecomWebhookUrl());
+        }
+        validateRequest(request);
+        Long ownerUserId = requireOwner(request);
         List<Long> memberUserIds = normalizeMemberUserIds(request.getMemberUserIds(), ownerUserId, null);
         validateProjectParticipants(ownerUserId, memberUserIds);
         llmModelService.requireProjectModelUsable(id, request.getLlmModelId());
 
-        applyRequest(entity, request);
+        applyRequest(entity, request, target);
+        boolean moved = !Objects.equals(snapshot.getGitlabProjectId(), entity.getGitlabProjectId())
+            || !GitLabRepositoryService.origin(snapshot).equals(GitLabRepositoryService.origin(entity));
+        if (moved) {
+            repositories.requireNoHistory(id);
+        }
+        repositories.validate(entity, request.getRepositoryWebhookSecret(), currentUserService.isAdmin());
         entity.setOwnerUserId(ownerUserId);
         entity.setUpdatedAt(new Date());
-        projectProfileMapper.updateById(entity);
-        clearReviewBranchesIfRequested(entity, request);
-        clearPromptContentIfRequested(entity, request);
-        clearExcludedReviewBranchesIfRequested(entity, request);
-        clearSupportedFileExtensionsIfRequested(entity, request);
-        syncProjectMembers(entity.getId(), memberUserIds);
-        llmModelService.requireProjectModelUsable(entity.getId(), request.getLlmModelId());
-        entity.setLlmModelId(request.getLlmModelId());
-        projectProfileMapper.updateById(entity);
+        // MyBatis skips null properties. Explicit clears must be part of the same UPDATE.
+        projectProfileMapper.update(entity, new LambdaUpdateWrapper<ProjectProfileEntity>()
+            .eq(ProjectProfileEntity::getId, id)
+            .set(entity.getReviewBranches() == null, ProjectProfileEntity::getReviewBranches, null)
+            .set(entity.getExcludedReviewBranches() == null, ProjectProfileEntity::getExcludedReviewBranches, null)
+            .set(request.getPromptContent() != null && entity.getPromptContent() == null,
+                ProjectProfileEntity::getPromptContent, null)
+            .set(request.getSupportedFileExtensions() != null && entity.getSupportedFileExtensions() == null,
+                ProjectProfileEntity::getSupportedFileExtensions, null));
+        if (moved) repositories.releaseIfUnused(snapshot);
+        syncProjectMembers(id, memberUserIds);
+        // The caller may have lost access after the membership change.
+        llmModelService.requireProjectModelUsable(id, request.getLlmModelId());
         return toResponse(entity);
     }
 
@@ -137,12 +152,7 @@ public class ProjectService {
             return new ArrayList<ProjectDetailResponse>();
         }
         wrapper.orderByDesc("id");
-        List<ProjectProfileEntity> entities = projectProfileMapper.selectList(wrapper);
-        List<ProjectDetailResponse> responses = new ArrayList<ProjectDetailResponse>();
-        for (ProjectProfileEntity entity : entities) {
-            responses.add(toResponse(entity));
-        }
-        return responses;
+        return projectProfileMapper.selectList(wrapper).stream().map(this::toResponse).collect(Collectors.toList());
     }
 
     public ProjectPageResponse page(ProjectQueryRequest request) {
@@ -170,35 +180,40 @@ public class ProjectService {
 
         ProjectPageResponse response = emptyPage(pageNo, pageSize);
         response.setTotal(page.getTotal());
-        List<ProjectDetailResponse> records = new ArrayList<ProjectDetailResponse>();
-        for (ProjectProfileEntity entity : page.getRecords()) {
-            records.add(toResponse(entity));
-        }
-        response.setRecords(records);
+        response.setRecords(page.getRecords().stream().map(this::toResponse).collect(Collectors.toList()));
         return response;
     }
 
-    @Transactional(rollbackFor = Exception.class)
     public void delete(Long id) {
-        ProjectProfileEntity entity = projectProfileMapper.selectById(id);
-        if (entity == null) {
-            throw new DomainException("PROJECT_NOT_FOUND", "Project not found");
-        }
-        requireProjectManager(entity);
-        projectProfileMapper.deleteById(id);
+        ProjectProfileEntity snapshot = managedProject(id);
+        repositories.prepareExisting(snapshot);
+        repositories.write(() -> {
+            lockManagedProject(snapshot, null);
+            repositories.detachProject(id);
+            projectProfileMapper.deleteById(id);
+            repositories.releaseIfUnused(snapshot);
+            return null;
+        });
     }
 
-    @Transactional(rollbackFor = Exception.class)
     public ProjectDetailResponse refresh(Long id) {
-        ProjectProfileEntity entity = projectProfileMapper.selectById(id);
-        if (entity == null) {
-            throw new DomainException("PROJECT_NOT_FOUND", "Project not found");
+        ProjectProfileEntity snapshot = managedProject(id);
+        if (snapshot.getGitlabProjectId() == null) {
+            throw new DomainException("PROJECT_GITLAB_ID_REQUIRED", "仓库标识缺失，请编辑项目并重新验证仓库。");
         }
-        requireProjectManager(entity);
-        fillGitLabProjectInfo(entity, entity.getGitlabProjectUrl(), entity.getGitlabWebhookToken());
-        entity.setUpdatedAt(new Date());
-        projectProfileMapper.updateById(entity);
-        return toResponse(entity);
+        repositories.prepareExisting(snapshot);
+        GitLabProjectPayload target = resolveProject(snapshot.getGitlabProjectUrl(), snapshot.getGitlabWebhookToken());
+        if (!target.getId().equals(snapshot.getGitlabProjectId())) {
+            throw new DomainException("PROJECT_REPOSITORY_CHANGED", "GitLab 仓库标识已变化，请核实地址。");
+        }
+        return repositories.write(() -> {
+            ProjectProfileEntity entity = lockManagedProject(snapshot, null);
+            entity.setGitlabProjectUrl(target.getWebUrl());
+            repositories.validate(entity, null, false);
+            entity.setUpdatedAt(new Date());
+            projectProfileMapper.updateById(entity);
+            return toResponse(entity);
+        });
     }
 
     public List<ProjectLlmModelOptionResponse> listAvailableLlmModels(Long projectId) {
@@ -210,12 +225,37 @@ public class ProjectService {
     }
 
     public ProjectCustomReviewBatchResponse createCustomReviewBatch(Long id, ProjectCustomReviewBatchRequest request) {
-        ProjectProfileEntity entity = projectProfileMapper.selectById(id);
-        if (entity == null) {
+        ProjectProfileEntity snapshot = managedProject(id);
+        return projectCustomReviewBatchService.createBatch(snapshot, request);
+    }
+
+    public void resolveSavedToken(GitLabProjectTestRequest request) {
+        if (request == null || request.getProjectId() == null || StringUtils.hasText(request.getGitlabWebhookToken())) {
+            return;
+        }
+        request.setGitlabWebhookToken(savedToken(managedProject(request.getProjectId()), request.getGitlabProjectUrl()));
+    }
+
+    private String savedToken(ProjectProfileEntity project, String url) {
+        if (!Objects.equals(project.getGitlabProjectUrl(), url)) {
+            throw new DomainException("GITLAB_TOKEN_REQUIRED", "修改仓库地址时请重新输入 API 凭据。");
+        }
+        return project.getGitlabWebhookToken();
+    }
+
+    private ProjectProfileEntity managedProject(Long id) {
+        ProjectProfileEntity snapshot = projectProfileMapper.selectById(id);
+        if (snapshot == null) {
             throw new DomainException("PROJECT_NOT_FOUND", "Project not found");
         }
-        requireProjectManager(entity);
-        return projectCustomReviewBatchService.createBatch(entity, request);
+        requireProjectManager(snapshot);
+        return snapshot;
+    }
+
+    private ProjectProfileEntity lockManagedProject(ProjectProfileEntity snapshot, GitLabProjectPayload target) {
+        ProjectProfileEntity current = repositories.lockCurrentProject(snapshot, target);
+        requireProjectManager(current);
+        return current;
     }
 
     private void validateRequest(ProjectUpsertRequest request) {
@@ -228,7 +268,7 @@ public class ProjectService {
         if (!StringUtils.hasText(request.getGitlabWebhookToken())) {
             throw new DomainException("GITLAB_TOKEN_REQUIRED", "GitLab token is required");
         }
-        if (Boolean.TRUE.equals(request.getAiReviewEnabled()) && request.getLlmModelId() == null) {
+        if (!Boolean.FALSE.equals(request.getAiReviewEnabled()) && request.getLlmModelId() == null) {
             throw new DomainException("PROJECT_LLM_MODEL_REQUIRED", "AI review enabled project must select a model");
         }
         if (Boolean.TRUE.equals(request.getWecomNotifyEnabled()) && !StringUtils.hasText(request.getWecomWebhookUrl())) {
@@ -239,18 +279,18 @@ public class ProjectService {
         }
     }
 
-    private void applyRequest(ProjectProfileEntity entity, ProjectUpsertRequest request) {
+    private void applyRequest(ProjectProfileEntity entity, ProjectUpsertRequest request, GitLabProjectPayload target) {
         entity.setProjectName(request.getProjectName().trim());
-        entity.setSourcePlatform(StringUtils.hasText(request.getSourcePlatform())
-            ? request.getSourcePlatform().trim() : "gitlab");
-        entity.setGitlabProjectUrl(request.getGitlabProjectUrl().trim());
+        entity.setSourcePlatform("gitlab");
+        entity.setGitlabProjectUrl(target.getWebUrl());
+        entity.setGitlabProjectId(target.getId());
         entity.setGitlabWebhookToken(normalizeText(request.getGitlabWebhookToken()));
-        entity.setReviewBranches(normalizeText(request.getReviewBranches()));
-        entity.setExcludedReviewBranches(normalizeText(request.getExcludedReviewBranches()));
-        fillGitLabProjectInfo(entity, request.getGitlabProjectUrl(), request.getGitlabWebhookToken());
+        entity.setReviewBranches(branchPolicy.normalize(request.getReviewBranches()));
+        entity.setExcludedReviewBranches(branchPolicy.normalize(request.getExcludedReviewBranches()));
         entity.setTemplateId(request.getTemplateId());
+        entity.setLlmModelId(request.getLlmModelId());
         entity.setSupportedFileExtensions(normalizeText(request.getSupportedFileExtensions()));
-        entity.setAiReviewEnabled(request.getAiReviewEnabled() == null ? Boolean.TRUE : request.getAiReviewEnabled());
+        entity.setAiReviewEnabled(!Boolean.FALSE.equals(request.getAiReviewEnabled()));
         entity.setReviewContextEnabled(request.getReviewContextEnabled() == null ? Boolean.TRUE : request.getReviewContextEnabled());
         entity.setGitlabNoteEnabled(request.getGitlabNoteEnabled() == null ? Boolean.TRUE : request.getGitlabNoteEnabled());
         entity.setWecomNotifyEnabled(request.getWecomNotifyEnabled() == null ? Boolean.FALSE : request.getWecomNotifyEnabled());
@@ -259,69 +299,16 @@ public class ProjectService {
         entity.setActive(request.getActive() == null ? Boolean.TRUE : request.getActive());
     }
 
-    private void clearReviewBranchesIfRequested(ProjectProfileEntity entity, ProjectUpsertRequest request) {
-        if (request.getReviewBranches() == null || StringUtils.hasText(request.getReviewBranches())) {
-            return;
-        }
-        LambdaUpdateWrapper<ProjectProfileEntity> wrapper = new LambdaUpdateWrapper<ProjectProfileEntity>()
-            .eq(ProjectProfileEntity::getId, entity.getId())
-            .set(ProjectProfileEntity::getReviewBranches, null);
-        projectProfileMapper.update(null, wrapper);
-        entity.setReviewBranches(null);
-    }
-
-    private void clearExcludedReviewBranchesIfRequested(ProjectProfileEntity entity, ProjectUpsertRequest request) {
-        if (request.getExcludedReviewBranches() == null || StringUtils.hasText(request.getExcludedReviewBranches())) {
-            return;
-        }
-        LambdaUpdateWrapper<ProjectProfileEntity> wrapper = new LambdaUpdateWrapper<ProjectProfileEntity>()
-            .eq(ProjectProfileEntity::getId, entity.getId())
-            .set(ProjectProfileEntity::getExcludedReviewBranches, null);
-        projectProfileMapper.update(null, wrapper);
-        entity.setExcludedReviewBranches(null);
-    }
-
-    private void clearPromptContentIfRequested(ProjectProfileEntity entity, ProjectUpsertRequest request) {
-        if (request.getPromptContent() == null || StringUtils.hasText(request.getPromptContent())) {
-            return;
-        }
-        LambdaUpdateWrapper<ProjectProfileEntity> wrapper = new LambdaUpdateWrapper<ProjectProfileEntity>()
-            .eq(ProjectProfileEntity::getId, entity.getId())
-            .set(ProjectProfileEntity::getPromptContent, null);
-        projectProfileMapper.update(null, wrapper);
-        entity.setPromptContent(null);
-    }
-
-    private void clearSupportedFileExtensionsIfRequested(ProjectProfileEntity entity, ProjectUpsertRequest request) {
-        if (request.getSupportedFileExtensions() == null || StringUtils.hasText(request.getSupportedFileExtensions())) {
-            return;
-        }
-        LambdaUpdateWrapper<ProjectProfileEntity> wrapper = new LambdaUpdateWrapper<ProjectProfileEntity>()
-            .eq(ProjectProfileEntity::getId, entity.getId())
-            .set(ProjectProfileEntity::getSupportedFileExtensions, null);
-        projectProfileMapper.update(null, wrapper);
-        entity.setSupportedFileExtensions(null);
-    }
-
-    private void fillGitLabProjectInfo(ProjectProfileEntity entity, String gitlabProjectUrl, String token) {
+    private GitLabProjectPayload resolveProject(String gitlabProjectUrl, String token) {
         GitLabProjectPayload payload = gitLabProjectResolver.resolveProject(gitlabProjectUrl, token);
-        entity.setGitlabProjectId(payload.getId());
-        if (StringUtils.hasText(payload.getWebUrl())) {
-            entity.setGitlabProjectUrl(payload.getWebUrl());
+        if (payload == null || payload.getId() == null || payload.getId() <= 0
+            || !GitLabProjectResolver.origin(gitlabProjectUrl).equals(GitLabProjectResolver.origin(payload.getWebUrl()))) {
+            throw new DomainException("GITLAB_ORIGIN_INVALID", "GitLab 返回的仓库地址或标识无效。");
         }
+        return payload;
     }
 
-    private Long resolveCreateOwnerUserId(ProjectUpsertRequest request, Long currentUserId, boolean admin) {
-        if (!admin) {
-            return currentUserId;
-        }
-        if (request.getOwnerUserId() == null) {
-            throw new DomainException("PROJECT_OWNER_REQUIRED", "Project owner is required");
-        }
-        return request.getOwnerUserId();
-    }
-
-    private Long resolveUpdateOwnerUserId(ProjectUpsertRequest request) {
+    private Long requireOwner(ProjectUpsertRequest request) {
         if (request.getOwnerUserId() == null) {
             throw new DomainException("PROJECT_OWNER_REQUIRED", "Project owner is required");
         }
@@ -437,7 +424,7 @@ public class ProjectService {
         response.setSourcePlatform(entity.getSourcePlatform());
         response.setGitlabProjectId(entity.getGitlabProjectId());
         response.setGitlabProjectUrl(entity.getGitlabProjectUrl());
-        response.setGitlabWebhookToken(entity.getGitlabWebhookToken());
+        response.setApiTokenConfigured(StringUtils.hasText(entity.getGitlabWebhookToken()));
         response.setReviewBranches(entity.getReviewBranches());
         response.setExcludedReviewBranches(entity.getExcludedReviewBranches());
         response.setOwnerUserId(entity.getOwnerUserId());
@@ -449,7 +436,7 @@ public class ProjectService {
         response.setReviewContextEnabled(entity.getReviewContextEnabled());
         response.setGitlabNoteEnabled(entity.getGitlabNoteEnabled());
         response.setWecomNotifyEnabled(entity.getWecomNotifyEnabled());
-        response.setWecomWebhookUrl(entity.getWecomWebhookUrl());
+        response.setWecomWebhookConfigured(StringUtils.hasText(entity.getWecomWebhookUrl()));
         response.setPromptContent(entity.getPromptContent());
         response.setActive(entity.getActive());
         response.setCreatedAt(entity.getCreatedAt());

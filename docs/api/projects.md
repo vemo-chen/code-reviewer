@@ -2,7 +2,7 @@
 
 ## 1. 说明
 
-项目管理接口用于维护项目维度配置。系统会根据项目的真实 GitLab URL 自动补全 `gitlab_project_id`，后续 webhook 运行时只按 `gitlab_project_id` 命中项目配置。
+项目管理接口用于维护项目维度配置。系统会根据项目的真实 GitLab URL 自动补全 `gitlab_project_id`，同一 GitLab 实例和仓库 ID 可绑定多个项目，其有效分支范围必须互斥。详见[迁移与配置](../shared-repository.md)。
 
 基础路径：
 
@@ -18,7 +18,12 @@
 - `projectName`：系统内自定义项目名称，必填
 - `sourcePlatform`：来源平台，当前默认 `gitlab`，可不传
 - `gitlabProjectUrl`：真实 GitLab 项目 URL，必填
-- `aiReviewEnabled`：是否开启 AI 代码审查
+- `gitlabWebhookToken` 沿用原字段名，表示项目出站 API 凭据。创建时必填，编辑留空保留原值，更改 URL 时必须重新填写。
+- `repositoryWebhookSecret` 表示独立的仓库入站密钥。首次接入时设置，同仓新增项目留空。只有管理员可以在已有项目编辑页更换，留空不变。
+- `reviewBranches`、`excludedReviewBranches` 为精确分支列表。编辑省略时保留，空字符串清空。包含为空即全部，排除优先。冲突返回 HTTP 400 和 `PROJECT_BRANCH_CONFLICT`，`message` 按项目分行，可直接作为纯文本显示。
+- 项目配置中的分支列表字符串以中英文逗号、分号或空白分隔。单个分支名无法包含这些字符或通配符，页面会禁选此类远端分支并拦截手动输入。手动批次的 `reviewBranches` 省略、传 `null` 或 `[]` 时使用项目允许的全部分支。非空数组中任一项为 `null`、空字符串、含空白或分隔符、含通配符或超出范围时，整批返回 `CUSTOM_REVIEW_BRANCH_SCOPE_INVALID`。
+- `ownerUserId` 与 `memberUserIds` 指定负责人和成员，非管理员创建时默认为本人负责。
+- `aiReviewEnabled` 默认为 `true`，省略或开启自动审查时必须指定 `llmModelId`，否则返回 `PROJECT_LLM_MODEL_REQUIRED`。
 - `gitlabNoteEnabled`：是否回写 GitLab Note
 - `wecomNotifyEnabled`：是否开启企业微信通知
 - `wecomWebhookUrl`：项目级企业微信 webhook，可选
@@ -36,7 +41,8 @@
 - `aiReviewEnabled`
 - `gitlabNoteEnabled`
 - `wecomNotifyEnabled`
-- `wecomWebhookUrl`
+- `apiTokenConfigured`、`wecomWebhookConfigured` 只表示是否已配置。API 凭据、仓库密钥和企微 URL 均不返回。
+- `reviewBranches`、`excludedReviewBranches`
 - `promptContent`
 - `active`
 - `createdAt`
@@ -68,6 +74,10 @@
 ```json
 {
   "projectName": "MAS Core",
+  "gitlabWebhookToken": "<project-api-token>",
+  "repositoryWebhookSecret": "<independent-repository-secret>",
+  "reviewBranches": "main,release",
+  "llmModelId": 3,
   "gitlabProjectUrl": "http://gitlab.example.com/group/mas-core",
   "aiReviewEnabled": true,
   "gitlabNoteEnabled": true,
@@ -95,7 +105,9 @@
     "aiReviewEnabled": true,
     "gitlabNoteEnabled": true,
     "wecomNotifyEnabled": true,
-    "wecomWebhookUrl": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=project-key",
+    "apiTokenConfigured": true,
+    "wecomWebhookConfigured": true,
+    "reviewBranches": "main,release",
     "promptContent": "# 项目硬性规范...",
     "active": true,
     "createdAt": "2026-04-08T04:00:00.000+00:00",
@@ -113,6 +125,8 @@
 ```json
 {
   "projectName": "MAS Core Updated",
+  "ownerUserId": 2,
+  "gitlabWebhookToken": "<project-api-token>",
   "gitlabProjectUrl": "http://gitlab.example.com/group/mas-core-updated",
   "aiReviewEnabled": false,
   "gitlabNoteEnabled": false,
@@ -122,7 +136,7 @@
 }
 ```
 
-说明：如果 `gitlabProjectUrl` 变化，系统会重新补全 `gitlabProjectId`。
+仓库地址变化后会重新校验 GitLab ID 与实例。负责人可在换到首次接入的仓库时设置独立密钥，不能修改已有仓库密钥。最后一个项目换出或被删除后，原仓库下次接入需要重新配置密钥。
 
 ## 7. 查询接口
 
@@ -157,4 +171,6 @@
 
 `POST /api/projects/{id}/refresh`
 
-用途：当 GitLab 项目 URL 变更或需要重新同步 `gitlabProjectId` 时使用。
+刷新会复核仓库身份与分支冲突。若 URL 已指向其他仓库，刷新拒绝改绑。存在审查事件、任务、批次或日报时，禁止换仓和删除。仍维护模型时须先移交模型。缺少 GitLab ID 的旧项目刷新返回 `PROJECT_GITLAB_ID_REQUIRED`。刷新、编辑或手动批次查询 GitLab 期间项目配置变化会返回 `PROJECT_CHANGED`，请重新读取后再提交。
+
+`POST /api/projects/gitlab/test` 和 `POST /api/projects/gitlab/branches` 在编辑时可传 `projectId` 与原始 `gitlabProjectUrl`，仅管理员或负责人可以复用已保存的凭据。地址变更后须显式提供新凭据。

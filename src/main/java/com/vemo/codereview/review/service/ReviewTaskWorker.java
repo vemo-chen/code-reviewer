@@ -13,6 +13,7 @@ import com.vemo.codereview.platform.gitlab.model.GitLabChangesPayload;
 import com.vemo.codereview.platform.gitlab.service.GitLabCommentPublisher;
 import com.vemo.codereview.platform.gitlab.service.GitLabReviewTargetService;
 import com.vemo.codereview.project.service.ProjectConfigService;
+import com.vemo.codereview.project.service.ProjectBranchReviewPolicy;
 import com.vemo.codereview.projecttemplate.service.ProjectTemplateResolverService;
 import com.vemo.codereview.review.entity.CodeReviewCommentEntity;
 import com.vemo.codereview.review.entity.CodeReviewEventEntity;
@@ -37,17 +38,20 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.Objects;
 import java.util.List;
 import java.util.Collections;
 import java.util.TimeZone;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 
 @Service
+@RequiredArgsConstructor
 public class ReviewTaskWorker {
 
     private static final Logger log = LoggerFactory.getLogger(ReviewTaskWorker.class);
@@ -68,6 +72,7 @@ public class ReviewTaskWorker {
     private final WeComNotificationService weComNotificationService;
     private final ReviewStateService reviewStateService;
     private final ProjectConfigService projectConfigService;
+    private final ProjectBranchReviewPolicy branchPolicy;
     private final ProjectTemplateResolverService projectTemplateResolverService;
     private final ReviewRuleService reviewRuleService;
     private final ReviewContextEnrichmentService reviewContextEnrichmentService;
@@ -77,55 +82,6 @@ public class ReviewTaskWorker {
     private final ReviewBatchPlanner reviewBatchPlanner;
     private final ReviewBatchExecutor reviewBatchExecutor;
     private final ReviewBatchAggregator reviewBatchAggregator;
-
-    public ReviewTaskWorker(
-        ReviewTaskStoreMapper codeReviewTaskMapper,
-        ReviewEventStoreMapper reviewEventStoreMapper,
-        GitLabReviewTargetService gitLabReviewTargetService,
-        PromptBuilderService promptBuilderService,
-        LlmGatewayService llmGatewayService,
-        ReviewResponseParser reviewResultParser,
-        ReviewScoreService reviewScoreService,
-        ReviewResultPersistenceService reviewResultPersistenceService,
-        GitLabCommentPublisher gitLabCommentPublisher,
-        ReviewRetryService reviewRetryService,
-        ReviewCommentStoreMapper codeReviewCommentMapper,
-        WeComNotificationService weComNotificationService,
-        ReviewStateService reviewStateService,
-        ProjectConfigService projectConfigService,
-        ProjectTemplateResolverService projectTemplateResolverService,
-        ReviewRuleService reviewRuleService,
-        ReviewContextEnrichmentService reviewContextEnrichmentService,
-        ObjectMapper objectMapper,
-        LlmConfigResolverService llmConfigResolverService,
-        ReviewSemanticUnitPlanner reviewSemanticUnitPlanner,
-        ReviewBatchPlanner reviewBatchPlanner,
-        ReviewBatchExecutor reviewBatchExecutor,
-        ReviewBatchAggregator reviewBatchAggregator) {
-        this.codeReviewTaskMapper = codeReviewTaskMapper;
-        this.reviewEventStoreMapper = reviewEventStoreMapper;
-        this.gitLabReviewTargetService = gitLabReviewTargetService;
-        this.promptBuilderService = promptBuilderService;
-        this.llmGatewayService = llmGatewayService;
-        this.reviewResultParser = reviewResultParser;
-        this.reviewScoreService = reviewScoreService;
-        this.reviewResultPersistenceService = reviewResultPersistenceService;
-        this.gitLabCommentPublisher = gitLabCommentPublisher;
-        this.reviewRetryService = reviewRetryService;
-        this.codeReviewCommentMapper = codeReviewCommentMapper;
-        this.weComNotificationService = weComNotificationService;
-        this.reviewStateService = reviewStateService;
-        this.projectConfigService = projectConfigService;
-        this.projectTemplateResolverService = projectTemplateResolverService;
-        this.reviewRuleService = reviewRuleService;
-        this.reviewContextEnrichmentService = reviewContextEnrichmentService;
-        this.objectMapper = objectMapper;
-        this.llmConfigResolverService = llmConfigResolverService;
-        this.reviewSemanticUnitPlanner = reviewSemanticUnitPlanner;
-        this.reviewBatchPlanner = reviewBatchPlanner;
-        this.reviewBatchExecutor = reviewBatchExecutor;
-        this.reviewBatchAggregator = reviewBatchAggregator;
-    }
 
     public ReviewExecutionContext process(Long taskId) {
         return process(taskId, true, UUID.randomUUID().toString());
@@ -172,6 +128,9 @@ public class ReviewTaskWorker {
             return null;
         }
 
+        if (executionToken == null) {
+            executionToken = task.getExecutionToken();
+        }
         CodeReviewEventEntity startingEvent = task.getEventId() == null ? null
             : reviewEventStoreMapper.selectById(task.getEventId());
         String expectedMrHeadSha = startingEvent == null ? null : startingEvent.getMrHeadSha();
@@ -183,11 +142,21 @@ public class ReviewTaskWorker {
             projectConfig = projectConfigService.findById(task.getProjectId());
             log.info("review project config loaded. taskId={}, projectId={}, elapsedMs={}",
                 task.getId(), task.getProjectId(), elapsedMs(workerStartNs));
+            if (!branchPolicy.ownsEvent(projectConfig, startingEvent)) {
+                reviewStateService.cancelStale(task.getId(), executionToken);
+                return null;
+            }
             Long gitLabProjectId = resolveGitLabProjectId(task, projectConfig);
             String gitLabProjectUrl = resolveGitLabProjectUrl(task, projectConfig);
             String gitLabApiToken = resolveGitLabApiToken(projectConfig);
             long contextStartNs = System.nanoTime();
             context = buildReviewContext(task, projectConfig, gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
+            if ("MR_REVIEW".equals(task.getTaskType()) && !matchesMr(startingEvent, context.getMergeRequestChanges())) {
+                log.info("Canceling MR review with mismatched or unverified target/head. taskId={}", task.getId());
+                reviewStateService.cancelStale(task.getId(), executionToken);
+                return null;
+            }
+            reviewContextEnrichmentService.enrich(context, projectConfig, gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
             log.info("review context built. taskId={}, targetType={}, gitlabFetchAndContextMs={}, elapsedMs={}",
                 task.getId(), context.getTargetType(), elapsedMs(contextStartNs), elapsedMs(workerStartNs));
             LlmRuntimeConfig runtimeConfig = llmConfigResolverService.resolve(task.getProjectId());
@@ -253,7 +222,8 @@ public class ReviewTaskWorker {
             }
             log.info("review result persisted. taskId={}, resultId={}, elapsedMs={}",
                 task.getId(), persistedResult.getId(), elapsedMs(workerStartNs));
-            if (shouldPublishGitLab(projectConfig)) {
+            if (Boolean.TRUE.equals(projectConfig.getGitlabNoteEnabled())
+                && ReviewOutputPolicy.canPublishGitLab(projectConfig, currentOwner(task, startingEvent))) {
                 long publishStartNs = System.nanoTime();
                 try {
                     publishReviewResult(task, persistedResult, context, gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
@@ -268,7 +238,7 @@ public class ReviewTaskWorker {
             QueryWrapper<CodeReviewCommentEntity> commentWrapper = new QueryWrapper<CodeReviewCommentEntity>();
             commentWrapper.eq("result_id", persistedResult.getId());
             List<CodeReviewCommentEntity> comments = codeReviewCommentMapper.selectList(commentWrapper);
-            if (shouldNotifyWeCom(projectConfig)) {
+            if (shouldNotifyWeCom(projectConfig, task, startingEvent)) {
                 markWeComPending(persistedResult);
                 try {
                     weComNotificationService.notifyReviewResult(
@@ -285,7 +255,7 @@ public class ReviewTaskWorker {
             log.warn("review task failed. taskId={}, elapsedMs={}, message={}",
                 task.getId(), elapsedMs(workerStartNs), ex.getMessage());
             boolean terminalFailure = reviewRetryService.handleFailure(task, executionToken, ex);
-            if (terminalFailure && shouldNotifyWeCom(projectConfig)) {
+            if (terminalFailure && shouldNotifyWeCom(projectConfig, task, startingEvent)) {
                 try {
                     weComNotificationService.notifyReviewFailure(
                         task.getProjectId(),
@@ -352,6 +322,19 @@ public class ReviewTaskWorker {
             || ReviewTaskLifecycle.FAILED.name().equals(status);
     }
 
+    private boolean matchesMr(CodeReviewEventEntity event, GitLabChangesPayload changes) {
+        if (changes == null || !Objects.equals(event.getSubmitBranch(), changes.getTargetBranch())
+            || !StringUtils.hasText(event.getMrHeadSha())) {
+            return false;
+        }
+        // GitLab can expose the new MR sha before its diff refs finish updating.
+        String sha = changes.getSha();
+        String diffHead = changes.getDiffRefs() == null ? null : changes.getDiffRefs().getHeadSha();
+        return (StringUtils.hasText(sha) || StringUtils.hasText(diffHead))
+            && (!StringUtils.hasText(sha) || event.getMrHeadSha().equals(sha))
+            && (!StringUtils.hasText(diffHead) || event.getMrHeadSha().equals(diffHead));
+    }
+
     private ReviewExecutionContext buildReviewContext(
         CodeReviewTaskEntity task,
         ProjectProfileEntity projectConfig,
@@ -405,7 +388,6 @@ public class ReviewTaskWorker {
             throw new DomainException("TASK_TYPE_UNSUPPORTED", "Unsupported review task type: " + task.getTaskType());
         }
         context.setMergeRequestChanges(changes);
-        reviewContextEnrichmentService.enrich(context, projectConfig, gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
         return context;
     }
 
@@ -450,7 +432,9 @@ public class ReviewTaskWorker {
         try {
             GitLabWebhookPayload payload = objectMapper.readValue(event.getPayloadJson(), GitLabWebhookPayload.class);
             metadata.setSubmitter(resolveSubmitter(payload, event));
-            metadata.setSubmitBranch(resolveBranch(payload));
+            if (!StringUtils.hasText(metadata.getSubmitBranch())) {
+                metadata.setSubmitBranch(resolveBranch(payload));
+            }
             metadata.setSubmitTime(resolveSubmitTime(payload, task, event));
             String submitMessage = resolveSubmitMessage(payload, task);
             if (StringUtils.hasText(submitMessage)) {
@@ -491,15 +475,10 @@ public class ReviewTaskWorker {
         if (payload == null) {
             return null;
         }
-        if (payload.getObjectAttributes() != null && StringUtils.hasText(payload.getObjectAttributes().getSourceBranch())) {
-            return payload.getObjectAttributes().getSourceBranch();
+        if (payload.getObjectAttributes() != null && StringUtils.hasText(payload.getObjectAttributes().getTargetBranch())) {
+            return payload.getObjectAttributes().getTargetBranch();
         }
-        if (StringUtils.hasText(payload.getRef())) {
-            String ref = payload.getRef();
-            int index = ref.lastIndexOf('/');
-            return index >= 0 ? ref.substring(index + 1) : ref;
-        }
-        return null;
+        return StringUtils.hasText(payload.getRef()) ? GitLabWebhookPayload.branchName(payload.getRef()) : null;
     }
 
     private String resolveSubmitTime(GitLabWebhookPayload payload, CodeReviewTaskEntity task, CodeReviewEventEntity event) {
@@ -601,12 +580,21 @@ public class ReviewTaskWorker {
         return projectConfig.getGitlabProjectUrl().trim();
     }
 
-    private boolean shouldPublishGitLab(ProjectProfileEntity projectConfig) {
-        return projectConfig == null || Boolean.TRUE.equals(projectConfig.getGitlabNoteEnabled());
+    private ProjectProfileEntity currentOwner(CodeReviewTaskEntity task, CodeReviewEventEntity original) {
+        if (original == null) {
+            return null;
+        }
+        CodeReviewEventEntity latest = reviewEventStoreMapper.selectById(task.getEventId());
+        ProjectProfileEntity current = projectConfigService.findById(task.getProjectId());
+        return branchPolicy.ownsEvent(current, latest)
+            && Objects.equals(original.getMrHeadSha(), latest.getMrHeadSha())
+            && Objects.equals(original.getSubmitBranch(), latest.getSubmitBranch()) ? current : null;
     }
 
-    private boolean shouldNotifyWeCom(ProjectProfileEntity projectConfig) {
-        return projectConfig != null && Boolean.TRUE.equals(projectConfig.getWecomNotifyEnabled());
+    private boolean shouldNotifyWeCom(ProjectProfileEntity snapshot, CodeReviewTaskEntity task,
+                                      CodeReviewEventEntity startingEvent) {
+        return snapshot != null && Boolean.TRUE.equals(snapshot.getWecomNotifyEnabled())
+            && ReviewOutputPolicy.canNotifyWeCom(snapshot, currentOwner(task, startingEvent));
     }
 
     private void markWeComPending(CodeReviewResultEntity result) {

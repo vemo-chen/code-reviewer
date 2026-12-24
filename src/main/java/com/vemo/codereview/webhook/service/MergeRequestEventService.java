@@ -12,108 +12,191 @@ import com.vemo.codereview.review.model.ReviewTaskLifecycle;
 import com.vemo.codereview.review.service.ReviewResultPersistenceService;
 import com.vemo.codereview.review.service.ReviewStateService;
 import com.vemo.codereview.webhook.model.StandardReviewEvent;
+import com.vemo.codereview.webhook.support.GitLabWebhookEventNormalizer;
 import java.util.Date;
+import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 @Slf4j
 @Service
+@RequiredArgsConstructor
 public class MergeRequestEventService {
 
+    private final GitLabWebhookEventNormalizer normalizer;
     private final ReviewEventStoreMapper eventMapper;
     private final ReviewTaskStoreMapper taskMapper;
     private final ReviewResultPersistenceService resultPersistenceService;
     private final ReviewStateService reviewStateService;
 
-    public MergeRequestEventService(ReviewEventStoreMapper eventMapper, ReviewTaskStoreMapper taskMapper,
-                                    ReviewResultPersistenceService resultPersistenceService,
-                                    ReviewStateService reviewStateService) {
-        this.eventMapper = eventMapper;
-        this.taskMapper = taskMapper;
-        this.resultPersistenceService = resultPersistenceService;
-        this.reviewStateService = reviewStateService;
-    }
-
+    // The caller holds the repository lock and passes only projects from that GitLab instance and repository.
     @Transactional(rollbackFor = Exception.class)
-    public void handle(StandardReviewEvent incoming, ProjectProfileEntity project) {
-        CodeReviewEventEntity existing = eventMapper.selectOne(new QueryWrapper<CodeReviewEventEntity>()
-            .eq("idempotent_key", incoming.getIdempotentKey()).last("FOR UPDATE"));
-        if (existing == null) {
-            create(incoming, project);
+    public void handle(List<ProjectProfileEntity> candidates, ProjectProfileEntity project, StandardReviewEvent incoming) {
+        List<Long> ids = candidates.stream().map(ProjectProfileEntity::getId).collect(Collectors.toList());
+        List<CodeReviewEventEntity> history = eventMapper.selectList(new QueryWrapper<CodeReviewEventEntity>()
+            .in("project_id", ids).eq("object_type", "merge_request").eq("object_id", incoming.getObjectId())
+            .orderByDesc("id").last("FOR UPDATE"));
+        CodeReviewEventEntity current = project == null ? null : history.stream()
+            .filter(event -> !"SUPERSEDED".equals(event.getMrState()))
+            .filter(event -> project.getId().equals(event.getProjectId()))
+            .filter(event -> Objects.equals(event.getSubmitBranch(), incoming.getSubmitBranch()))
+            .findFirst().orElse(null);
+        Long switchTime = acceptedTime(history, current, incoming, project == null);
+        if (switchTime == null) {
+            log.info("MR ignored as stale. gitlabProjectId={}, mrId={}",
+                candidates.get(0).getGitlabProjectId(), incoming.getObjectId());
             return;
         }
-        boolean headChanged = StringUtils.hasText(incoming.getMrHeadSha())
-            && !incoming.getMrHeadSha().equals(existing.getMrHeadSha());
-        updateEvent(existing, incoming);
-        eventMapper.updateById(existing);
-        CodeReviewTaskEntity task = taskMapper.selectOne(new QueryWrapper<CodeReviewTaskEntity>()
-            .eq("event_id", existing.getId()).last("FOR UPDATE"));
-        if (task == null) {
-            if (headChanged) {
-                createTask(existing, incoming, project);
+
+        boolean enabled = project != null && Boolean.TRUE.equals(project.getActive())
+            && Boolean.TRUE.equals(project.getAiReviewEnabled());
+        // Never attach an ignored commit to the task and result of a previously reviewed head.
+        if (!enabled && current != null && !ReviewEventLifecycle.IGNORED.name().equals(current.getStatus())
+            && !Objects.equals(current.getMrHeadSha(), incoming.getMrHeadSha())) {
+            current = null;
+        }
+        boolean archived = false;
+        for (CodeReviewEventEntity event : history) {
+            if (event != current && !"SUPERSEDED".equals(event.getMrState())) {
+                supersede(event, switchTime);
+                archived = true;
+            }
+        }
+        if (project == null) {
+            // Further unmanaged deliveries advance the last switch without inventing a project.
+            if (!archived && !history.isEmpty()) {
+                eventMapper.update(null, new UpdateWrapper<CodeReviewEventEntity>().eq("id", history.get(0).getId())
+                    .set("mr_superseded_at_ms", switchTime));
             }
             return;
         }
-        if (!headChanged) {
+        if (current == null) {
+            create(incoming, project, enabled);
+        } else {
+            updateReview(current, incoming, project, enabled);
+        }
+    }
+
+    // Use GitLab's timestamp. The local updated_at also changes when a worker finishes a task.
+    private Long acceptedTime(List<CodeReviewEventEntity> history, CodeReviewEventEntity current,
+                              StandardReviewEvent incoming, boolean unmanaged) {
+        Date timestamp = normalizer.updatedAt(incoming.getPayloadJson());
+        // A delayed update for this MR must never reopen a completed merge, even without a timestamp.
+        if (current != null && "MERGED".equals(current.getMrState()) && !"MERGED".equals(incoming.getMrState())) {
+            return null;
+        }
+        Date latest = null;
+        Date currentTime = null;
+        for (CodeReviewEventEntity event : history) {
+            boolean archived = "SUPERSEDED".equals(event.getMrState());
+            if (archived && timestamp == null && !unmanaged) {
+                return null;
+            }
+            Date prior = archived && event.getMrSupersededAtMs() != null
+                ? new Date(event.getMrSupersededAtMs()) : normalizer.updatedAt(event.getPayloadJson());
+            if (prior != null && (latest == null || prior.after(latest))) {
+                latest = prior;
+            }
+            if (event == current) {
+                currentTime = prior;
+            }
+        }
+        if (timestamp == null) {
+            if (latest == null) {
+                return System.currentTimeMillis();
+            }
+            return unmanaged ? Math.max(System.currentTimeMillis(), latest.getTime()) : null;
+        }
+        if (latest == null || timestamp.after(latest)) {
+            return timestamp.getTime();
+        }
+        // A switch and the new active event share a timestamp. Only that version may replay it.
+        if (current != null && timestamp.equals(latest) && timestamp.equals(currentTime)
+            && Objects.equals(current.getMrHeadSha(), incoming.getMrHeadSha())) {
+            if ("CLOSED".equals(current.getMrState()) && !"CLOSED".equals(incoming.getMrState())
+                && !"MERGED".equals(incoming.getMrState())) {
+                return null;
+            }
+            return timestamp.getTime();
+        }
+        return null;
+    }
+
+    private void supersede(CodeReviewEventEntity previous, long switchTime) {
+        eventMapper.update(null, new UpdateWrapper<CodeReviewEventEntity>().eq("id", previous.getId())
+            .set("mr_superseded_at_ms", switchTime)
+            .set("mr_state", "SUPERSEDED").set("idempotent_key", "archived-mr-" + previous.getId()));
+        taskMapper.update(null, new UpdateWrapper<CodeReviewTaskEntity>().eq("event_id", previous.getId())
+            .and(tasks -> tasks.in("status", "PENDING", "RUNNING")
+                .or(retry -> retry.eq("status", "FAILED").isNotNull("next_retry_at")))
+            .set("status", "CANCELED").set("execution_token", null).set("next_retry_at", null)
+            .set("finished_at", new Date()).set("updated_at", new Date()));
+    }
+
+    private void updateReview(CodeReviewEventEntity existing, StandardReviewEvent incoming,
+                              ProjectProfileEntity project, boolean enabled) {
+        boolean headChanged = StringUtils.hasText(incoming.getMrHeadSha())
+            && !incoming.getMrHeadSha().equals(existing.getMrHeadSha());
+        updateEvent(existing, incoming, project);
+        eventMapper.updateById(existing);
+        if (!enabled) {
+            return;
+        }
+        CodeReviewTaskEntity task = taskMapper.selectOne(new QueryWrapper<CodeReviewTaskEntity>()
+            .eq("event_id", existing.getId()).last("FOR UPDATE"));
+        if (task == null) {
+            if (headChanged || ReviewEventLifecycle.IGNORED.name().equals(existing.getStatus())) {
+                existing.setStatus(ReviewEventLifecycle.RECEIVED.name());
+                reviewStateService.createPendingTask(existing, "MR_REVIEW", incoming.getTargetId(), incoming.getTargetTitle(), new Date());
+            }
+            return;
+        }
+        boolean resume = ReviewTaskLifecycle.CANCELED.name().equals(task.getStatus())
+            && StringUtils.hasText(incoming.getMrHeadSha());
+        if (!headChanged && !resume) {
+            log.info("MR delivery with unchanged head. projectId={}, taskId={}", project.getId(), task.getId());
             syncTaskDisplayFields(task, incoming);
             return;
         }
-        resultPersistenceService.deleteByTaskId(task.getId());
-        resetTask(task, incoming);
-        updateResetTask(task);
+        if (headChanged) {
+            resultPersistenceService.deleteByTaskId(task.getId());
+        }
+        taskMapper.update(null, ReviewStateService.pendingUpdate(task.getId())
+            .set("target_id", incoming.getTargetId())
+            .set("target_title", incoming.getTargetTitle())
+            .set("fix_status", null)
+            .set("fix_submitted_by", null)
+            .set("fix_submitted_at", null)
+            .set("fix_reviewed_by", null)
+            .set("fix_reviewed_at", null)
+            .set("fix_review_comment", null));
+        if (!ReviewEventLifecycle.TASK_CREATED.name().equals(existing.getStatus())) {
+            eventMapper.update(null, new UpdateWrapper<CodeReviewEventEntity>().eq("id", existing.getId())
+                .set("status", ReviewEventLifecycle.TASK_CREATED.name()));
+        }
     }
 
-    private void create(StandardReviewEvent incoming, ProjectProfileEntity project) {
-        Date now = new Date();
-        CodeReviewEventEntity event = new CodeReviewEventEntity();
-        event.setSourcePlatform(incoming.getSourcePlatform());
-        event.setEventType(incoming.getEventType());
-        event.setProjectId(project.getId());
-        event.setProjectName(project.getProjectName());
-        event.setObjectId(incoming.getObjectId());
-        event.setObjectType(incoming.getObjectType());
-        event.setOperatorId(incoming.getOperatorId());
-        event.setOperatorName(incoming.getOperatorName());
-        event.setSubmitBranch(incoming.getSubmitBranch());
-        event.setSubmitTime(incoming.getSubmitTime());
-        event.setMrState(incoming.getMrState());
-        event.setMrHeadSha(incoming.getMrHeadSha());
-        event.setMergedSha(incoming.getMergedSha());
-        event.setIdempotentKey(incoming.getIdempotentKey());
-        event.setPayloadJson(incoming.getPayloadJson());
-        event.setStatus(ReviewEventLifecycle.RECEIVED.name());
-        event.setCreatedAt(now);
-        event.setUpdatedAt(now);
+    private void create(StandardReviewEvent incoming, ProjectProfileEntity project, boolean enabled) {
+        CodeReviewEventEntity event = normalizer.newEvent(incoming, project, new Date());
         eventMapper.insert(event);
+        if (!enabled) {
+            reviewStateService.markEventIgnored(event);
+            return;
+        }
         if (!StringUtils.hasText(event.getOperatorId())) {
             log.warn("MR_CREATOR_MISSING idempotentKey={}", event.getIdempotentKey());
         }
-        createTask(event, incoming, project);
+        reviewStateService.createPendingTask(event, "MR_REVIEW", incoming.getTargetId(), incoming.getTargetTitle(), new Date());
     }
 
-    private void createTask(CodeReviewEventEntity event, StandardReviewEvent incoming, ProjectProfileEntity project) {
-        Date now = new Date();
-        CodeReviewTaskEntity task = new CodeReviewTaskEntity();
-        task.setEventId(event.getId());
-        task.setTaskType("MR_REVIEW");
-        task.setSourcePlatform(incoming.getSourcePlatform());
-        task.setProjectId(project.getId());
-        task.setTargetId(incoming.getTargetId());
-        task.setTargetTitle(incoming.getTargetTitle());
-        task.setStatus(ReviewTaskLifecycle.PENDING.name());
-        task.setRetryCount(0);
-        task.setCreatedAt(now);
-        task.setUpdatedAt(now);
-        taskMapper.insert(task);
-        reviewStateService.markEventTaskCreated(event);
-    }
-
-    private void updateEvent(CodeReviewEventEntity existing, StandardReviewEvent incoming) {
+    private void updateEvent(CodeReviewEventEntity existing, StandardReviewEvent incoming, ProjectProfileEntity project) {
         existing.setEventType(incoming.getEventType());
-        existing.setProjectName(incoming.getProjectName());
+        existing.setProjectName(StringUtils.hasText(project.getProjectName()) ? project.getProjectName() : incoming.getProjectName());
         existing.setSubmitBranch(incoming.getSubmitBranch());
         existing.setMrState(incoming.getMrState());
         existing.setMrHeadSha(incoming.getMrHeadSha());
@@ -138,52 +221,6 @@ public class MergeRequestEventService {
             .set("target_id", incoming.getTargetId())
             .set("target_title", incoming.getTargetTitle())
             .set("updated_at", now);
-        taskMapper.update(null, wrapper);
-        task.setTargetId(incoming.getTargetId());
-        task.setTargetTitle(incoming.getTargetTitle());
-        task.setUpdatedAt(now);
-    }
-
-    private void resetTask(CodeReviewTaskEntity task, StandardReviewEvent incoming) {
-        task.setTargetId(incoming.getTargetId());
-        task.setTargetTitle(incoming.getTargetTitle());
-        task.setStatus(ReviewTaskLifecycle.PENDING.name());
-        task.setFixStatus(null);
-        task.setFixSubmittedBy(null);
-        task.setFixSubmittedAt(null);
-        task.setFixReviewedBy(null);
-        task.setFixReviewedAt(null);
-        task.setFixReviewComment(null);
-        task.setRetryCount(0);
-        task.setNextRetryAt(null);
-        task.setExecutionToken(null);
-        task.setErrorCode(null);
-        task.setErrorMessage(null);
-        task.setStartedAt(null);
-        task.setFinishedAt(null);
-        task.setUpdatedAt(new Date());
-    }
-
-    private void updateResetTask(CodeReviewTaskEntity task) {
-        UpdateWrapper<CodeReviewTaskEntity> wrapper = new UpdateWrapper<CodeReviewTaskEntity>();
-        wrapper.eq("id", task.getId())
-            .set("target_id", task.getTargetId())
-            .set("target_title", task.getTargetTitle())
-            .set("status", task.getStatus())
-            .set("fix_status", null)
-            .set("fix_submitted_by", null)
-            .set("fix_submitted_at", null)
-            .set("fix_reviewed_by", null)
-            .set("fix_reviewed_at", null)
-            .set("fix_review_comment", null)
-            .set("retry_count", 0)
-            .set("next_retry_at", null)
-            .set("execution_token", null)
-            .set("error_code", null)
-            .set("error_message", null)
-            .set("started_at", null)
-            .set("finished_at", null)
-            .set("updated_at", task.getUpdatedAt());
         taskMapper.update(null, wrapper);
     }
 }

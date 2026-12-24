@@ -58,8 +58,19 @@ class ReviewResultPersistenceServiceTest {
     @Autowired
     private ReviewTaskStoreMapper taskMapper;
 
-    @Test
-    void shouldCompleteMrReviewWithFixStatusAtomically() {
+    @Autowired
+    private org.springframework.jdbc.core.JdbcTemplate db;
+
+    @org.junit.jupiter.api.BeforeEach
+    void seedCurrentProject() {
+        db.update("MERGE INTO project_profile (id, project_key, project_name, source_platform, gitlab_project_id, "
+            + "gitlab_project_url, review_branches, ai_review_enabled, active, created_at, updated_at) KEY(id) "
+            + "VALUES (3001,'guard','guard','gitlab',3001,'https://lab.test/t/p','test-cr',1,1,NOW(),NOW())");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"current", "moved", "push"})
+    void shouldCompleteOnlyWhileStillOwningBranch(String scenario) {
         Date now = new Date();
         CodeReviewEventEntity event = new CodeReviewEventEntity();
         event.setSourcePlatform("gitlab");
@@ -70,7 +81,7 @@ class ReviewResultPersistenceServiceTest {
         event.setObjectType("merge_request");
         event.setSubmitBranch("test-cr");
         event.setMrHeadSha("head-1");
-        event.setIdempotentKey("mr-atomic-fix-status-1");
+        event.setIdempotentKey("mr-atomic-fix-status-" + scenario);
         event.setStatus("TASK_CREATED");
         event.setCreatedAt(now);
         event.setUpdatedAt(now);
@@ -99,6 +110,22 @@ class ReviewResultPersistenceServiceTest {
         output.setProviderName("openai-compatible");
         output.setModelName("deepseek-chat");
 
+        if (!"current".equals(scenario)) {
+            db.update("UPDATE project_profile SET review_branches='elsewhere' WHERE id=3001");
+            if ("push".equals(scenario)) {
+                db.update("UPDATE code_review_event SET event_type='push' WHERE id=?", event.getId());
+                db.update("UPDATE code_review_task SET task_type='COMMIT_REVIEW' WHERE id=?", task.getId());
+                assertEquals(null, reviewResultPersistenceService.completeAggregatedReview(
+                    task.getId(), "mr-token-1", output, null));
+            } else {
+                assertFalse(reviewResultPersistenceService.completeMrReview(
+                    task.getId(), "head-1", "mr-token-1", output, null).isCompleted());
+            }
+            assertEquals("CANCELED", taskMapper.selectById(task.getId()).getStatus());
+            assertEquals(0L, codeReviewResultMapper.selectCount(
+                new QueryWrapper<CodeReviewResultEntity>().eq("task_id", task.getId())));
+            return;
+        }
         MrReviewCompletion completion = reviewResultPersistenceService.completeMrReview(
             task.getId(), "head-1", "mr-token-1", output, null);
         CodeReviewTaskEntity savedTask = taskMapper.selectById(task.getId());

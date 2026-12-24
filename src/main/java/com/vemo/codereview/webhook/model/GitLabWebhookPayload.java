@@ -34,6 +34,11 @@ public class GitLabWebhookPayload {
     @JsonProperty("total_commits_count")
     private Integer totalCommitsCount;
 
+    public static String branchName(String ref) {
+        String prefix = "refs/heads/";
+        return ref != null && ref.startsWith(prefix) ? ref.substring(prefix.length()) : ref;
+    }
+
     @Getter
     @Setter
     public static class User {
@@ -45,6 +50,8 @@ public class GitLabWebhookPayload {
     @Getter
     @Setter
     public static class Project {
+        @JsonProperty("web_url")
+        private String webUrl;
         private Long id;
         private String name;
     }

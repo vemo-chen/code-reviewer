@@ -1,7 +1,9 @@
 package com.vemo.codereview.review;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -13,12 +15,15 @@ import static org.mockito.Mockito.when;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.vemo.codereview.CodeReviewerApplication;
 import com.vemo.codereview.auth.service.CurrentUserService;
+import com.vemo.codereview.common.exception.DomainException;
+import com.vemo.codereview.dashboard.model.BatchRetryResponse;
 import com.vemo.codereview.dashboard.entity.ProjectProfileEntity;
 import com.vemo.codereview.dashboard.mapper.ProjectProfileMapper;
 import com.vemo.codereview.platform.gitlab.model.GitLabCommitPayload;
 import com.vemo.codereview.platform.gitlab.model.GitLabBranchPayload;
 import com.vemo.codereview.platform.gitlab.service.GitLabReviewTargetService;
 import com.vemo.codereview.project.model.ProjectCustomReviewBatchRequest;
+import com.vemo.codereview.project.model.ProjectCustomReviewBatchResponse;
 import com.vemo.codereview.review.entity.CodeReviewBatchEntity;
 import com.vemo.codereview.review.entity.CodeReviewBatchTaskRelEntity;
 import com.vemo.codereview.review.entity.CodeReviewEventEntity;
@@ -28,6 +33,7 @@ import com.vemo.codereview.review.mapper.ReviewBatchTaskRelStoreMapper;
 import com.vemo.codereview.review.mapper.ReviewEventStoreMapper;
 import com.vemo.codereview.review.mapper.ReviewTaskStoreMapper;
 import com.vemo.codereview.review.service.ProjectCustomReviewBatchService;
+import com.vemo.codereview.review.service.ReviewTaskManualRetryService;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
@@ -54,6 +60,12 @@ class ProjectCustomReviewBatchServiceTest {
 
     @Autowired
     private ProjectCustomReviewBatchService projectCustomReviewBatchService;
+
+    @Autowired
+    private ReviewTaskManualRetryService manualRetry;
+
+    @Autowired
+    private com.vemo.codereview.dashboard.service.DashboardQueryService dashboard;
 
     @Autowired
     private ProjectProfileMapper projectProfileMapper;
@@ -89,6 +101,151 @@ class ProjectCustomReviewBatchServiceTest {
 
         when(currentUserService.requireCurrentUserId()).thenReturn(9L);
         when(currentUserService.requireCurrentUserDisplayName()).thenReturn("reviewer");
+    }
+
+    @Test
+    void sameCommitOnRetainedBranchCreatesIndependentTaskAfterTransfer() {
+        ProjectProfileEntity project = insertProject("feature,main");
+        when(gitLabReviewTargetService.listBranchCommits(any(), any(), any(), any(), any(), any()))
+            .thenReturn(Arrays.asList(buildCommit("shared", "One commit")));
+        ProjectCustomReviewBatchRequest request = new ProjectCustomReviewBatchRequest();
+        request.setStartTime("2026-05-01 00:00:00");
+        request.setEndTime("2026-05-09 23:59:59");
+        request.setReviewMode("FORCE_REREVIEW");
+        request.setReviewBranches(Arrays.asList("feature"));
+        projectCustomReviewBatchService.createBatch(project, request);
+        CodeReviewTaskEntity old = reviewTaskStoreMapper.selectOne(null);
+        old.setStatus("SUCCESS");
+        reviewTaskStoreMapper.updateById(old);
+        project.setReviewBranches("main");
+        projectProfileMapper.updateById(project);
+        request.setReviewBranches(Arrays.asList("main"));
+        ProjectCustomReviewBatchResponse response = projectCustomReviewBatchService.createBatch(project, request);
+        assertEquals(1, response.getCreatedTaskCount());
+        assertEquals(0, response.getRetriedTaskCount());
+        assertEquals(0, response.getFailedCount());
+        assertEquals("SUCCESS", reviewTaskStoreMapper.selectById(old.getId()).getStatus());
+        CodeReviewTaskEntity created = reviewTaskStoreMapper.selectOne(new QueryWrapper<CodeReviewTaskEntity>()
+            .eq("status", "PENDING"));
+        CodeReviewEventEntity event = reviewEventStoreMapper.selectById(created.getEventId());
+        assertEquals("main", event.getSubmitBranch());
+        assertNotEquals(reviewEventStoreMapper.selectById(old.getEventId()).getIdempotentKey(), event.getIdempotentKey());
+        assertEquals(1, projectCustomReviewBatchService.createBatch(project, request).getSkippedRunningCount());
+        assertEquals(2L, reviewTaskStoreMapper.selectCount(null));
+    }
+
+    @Test
+    void singleAndBatchRetryKeepTransferredPushHistoryIntact() {
+        when(currentUserService.isAdmin()).thenReturn(true);
+        ProjectProfileEntity project = insertProject("main");
+        CodeReviewEventEntity old = insertEvent(project, "old", "push", "feature");
+        old.setObjectType("push");
+        reviewEventStoreMapper.updateById(old);
+        CodeReviewTaskEntity success = insertTask(old.getId(), project.getId(), "old", "SUCCESS", "Old");
+        CodeReviewEventEntity current = insertEvent(project, "new", "push", "main");
+        CodeReviewTaskEntity failed = insertTask(current.getId(), project.getId(), "new", "FAILED", "New");
+        assertEquals("TASK_RETRY_INVALID", assertThrows(DomainException.class,
+            () -> manualRetry.retry(success.getId())).getCode());
+        BatchRetryResponse batch = manualRetry.batchRetry(Arrays.asList(success.getId(), failed.getId()));
+        assertEquals(1, batch.getFailedCount());
+        assertEquals(1, batch.getSuccessCount());
+        assertEquals("SUCCESS", reviewTaskStoreMapper.selectById(success.getId()).getStatus());
+        assertEquals("PENDING", reviewTaskStoreMapper.selectById(failed.getId()).getStatus());
+    }
+
+    @Test
+    void manualRetryRecoversOnlyCurrentCanceledMrAfterBranchReturns() {
+        when(currentUserService.isAdmin()).thenReturn(true);
+        ProjectProfileEntity project = insertProject("release");
+        CodeReviewEventEntity event = insertEvent(project, "77", "merge_request", "main");
+        event.setObjectType("merge_request");
+        event.setMrHeadSha("head-1");
+        event.setMrState("OPEN");
+        reviewEventStoreMapper.updateById(event);
+        CodeReviewTaskEntity task = insertTask(event.getId(), project.getId(), "7", "CANCELED", "Return branch");
+        task.setTaskType("MR_REVIEW");
+        reviewTaskStoreMapper.updateById(task);
+        assertEquals(false, dashboard.pageReviewTasks(1, 10).getRecords().get(0).isManualRetryAllowed());
+        assertEquals("TASK_RETRY_INVALID", assertThrows(DomainException.class, () -> manualRetry.retry(task.getId())).getCode());
+        project.setReviewBranches("main");
+        projectProfileMapper.updateById(project);
+        assertTrue(dashboard.pageReviewTasks(1, 10).getRecords().get(0).isManualRetryAllowed());
+        manualRetry.retry(task.getId());
+        assertEquals("PENDING", reviewTaskStoreMapper.selectById(task.getId()).getStatus());
+        event.setMrState("SUPERSEDED");
+        reviewEventStoreMapper.updateById(event);
+        reviewTaskStoreMapper.updateById(task);
+        assertEquals(false, dashboard.pageReviewTasks(1, 10).getRecords().get(0).isManualRetryAllowed());
+        assertEquals(1, manualRetry.batchRetry(Arrays.asList(task.getId())).getFailedCount());
+        assertEquals("CANCELED", reviewTaskStoreMapper.selectById(task.getId()).getStatus());
+    }
+
+    @Test
+    void blankOrNullManualBranchesNeverExpandToAll() {
+        ProjectProfileEntity project = insertProject(null);
+        ProjectCustomReviewBatchRequest request = new ProjectCustomReviewBatchRequest();
+        request.setStartTime("2026-05-01 00:00:00");
+        request.setEndTime("2026-05-09 23:59:59");
+        for (String name : Arrays.asList(null, "", " ", "\t", " main", "main ")) {
+            for (List<String> names : Arrays.asList(Arrays.asList(name), Arrays.asList("dev", name))) {
+                request.setReviewBranches(names);
+                assertEquals("CUSTOM_REVIEW_BRANCH_SCOPE_INVALID", assertThrows(DomainException.class,
+                    () -> projectCustomReviewBatchService.createBatch(project, request)).getCode());
+            }
+        }
+        org.mockito.Mockito.verifyNoInteractions(gitLabProjectResolver, gitLabReviewTargetService);
+        assertEquals(0L, reviewBatchStoreMapper.selectCount(null));
+    }
+
+    @Test
+    void batchKeepsEntireLongBranchScope() {
+        String branches = java.util.stream.IntStream.range(0, 34)
+            .mapToObj(i -> "release/abcdefghijklmnopqrstuvwx" + i).collect(Collectors.joining(","));
+        assertTrue(branches.length() > 1000);
+        ProjectProfileEntity project = insertProject(branches);
+        ProjectCustomReviewBatchRequest request = new ProjectCustomReviewBatchRequest();
+        request.setStartTime("2026-05-01 00:00:00");
+        request.setEndTime("2026-05-09 23:59:59");
+        request.setReviewBranches(new ArrayList<>());
+        ProjectCustomReviewBatchResponse response = projectCustomReviewBatchService.createBatch(project, request);
+        assertEquals(branches, reviewBatchStoreMapper.selectById(response.getBatchId()).getBranchScope());
+    }
+
+    @Test
+    void manualBranchListMustNotTreatASingleNameAsSeveralBranches() {
+        ProjectProfileEntity project = insertProject(null);
+        ProjectCustomReviewBatchRequest request = new ProjectCustomReviewBatchRequest();
+        request.setStartTime("2026-05-01 00:00:00");
+        request.setEndTime("2026-05-09 23:59:59");
+        for (String name : Arrays.asList("fix；issue", "a,b", "a，b", "a;b", "a b", "a*")) {
+            request.setReviewBranches(Arrays.asList(name));
+            assertEquals("CUSTOM_REVIEW_BRANCH_SCOPE_INVALID", assertThrows(DomainException.class,
+                () -> projectCustomReviewBatchService.createBatch(project, request)).getCode());
+        }
+        assertEquals(0L, reviewBatchStoreMapper.selectCount(null));
+    }
+
+    @Test
+    void shouldRejectChangedConfigAfterRemoteFetchOutsideTransaction() {
+        ProjectProfileEntity project = insertProject("master");
+        when(gitLabReviewTargetService.listBranchCommits(any(), any(), eq("master"), any(), any(), any()))
+            .thenAnswer(call -> {
+                org.junit.jupiter.api.Assertions.assertFalse(
+                    org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                ProjectProfileEntity changed = projectProfileMapper.selectById(project.getId());
+                changed.setReviewBranches("release");
+                projectProfileMapper.updateById(changed);
+                return Arrays.asList(buildCommit("sha-a", "Commit A"));
+            });
+        ProjectCustomReviewBatchRequest request = new ProjectCustomReviewBatchRequest();
+        request.setStartTime("2026-05-01 00:00:00");
+        request.setEndTime("2026-05-09 23:59:59");
+        request.setReviewMode("SKIP_REVIEWED");
+        com.vemo.codereview.common.exception.DomainException error = org.junit.jupiter.api.Assertions.assertThrows(
+            com.vemo.codereview.common.exception.DomainException.class,
+            () -> projectCustomReviewBatchService.createBatch(project, request));
+        assertEquals("PROJECT_CHANGED", error.getCode());
+        assertEquals(0L, reviewBatchStoreMapper.selectCount(null));
     }
 
     @Test
@@ -161,8 +318,9 @@ class ProjectCustomReviewBatchServiceTest {
 
     }
 
-    @Test
-    void shouldForceRereviewFinishedTasksAndKeepSingleTaskPerCommit() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"FAILED", "CANCELED"})
+    void shouldForceRereviewFinishedTasksAndKeepSingleTaskPerCommit(String finishedStatus) {
         ProjectProfileEntity project = insertProject("master");
         CodeReviewEventEntity successEvent = insertEvent(project, "sha-d", "push", "master");
         CodeReviewTaskEntity successTask = insertTask(successEvent.getId(), project.getId(), "sha-d", "SUCCESS", "Commit D");
@@ -173,7 +331,7 @@ class ProjectCustomReviewBatchServiceTest {
         reviewTaskStoreMapper.updateById(successTask);
 
         CodeReviewEventEntity failedEvent = insertEvent(project, "sha-e", "push", "master");
-        CodeReviewTaskEntity failedTask = insertTask(failedEvent.getId(), project.getId(), "sha-e", "FAILED", "Commit E");
+        CodeReviewTaskEntity failedTask = insertTask(failedEvent.getId(), project.getId(), "sha-e", finishedStatus, "Commit E");
         failedTask.setRetryCount(2);
         failedTask.setErrorCode("ERR");
         failedTask.setErrorMessage("failed");
@@ -331,7 +489,7 @@ class ProjectCustomReviewBatchServiceTest {
         entity.setGitlabProjectUrl("http://gitlab.example.com/group/mas-core");
         entity.setGitlabWebhookToken("project-token");
         entity.setReviewBranches(reviewBranches);
-        entity.setOwnerUserId(2L);
+        entity.setOwnerUserId(9L);
         entity.setAiReviewEnabled(true);
         entity.setReviewContextEnabled(true);
         entity.setGitlabNoteEnabled(true);
@@ -340,7 +498,7 @@ class ProjectCustomReviewBatchServiceTest {
         entity.setCreatedAt(now);
         entity.setUpdatedAt(now);
         projectProfileMapper.insert(entity);
-        return entity;
+        return projectProfileMapper.selectById(entity.getId());
     }
 
     private CodeReviewEventEntity insertEvent(ProjectProfileEntity project, String objectId, String eventType, String submitBranch) {

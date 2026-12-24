@@ -1,5 +1,8 @@
 package com.vemo.codereview.webhook.support;
 
+import com.vemo.codereview.dashboard.entity.ProjectProfileEntity;
+import com.vemo.codereview.review.entity.CodeReviewEventEntity;
+import com.vemo.codereview.review.model.ReviewEventLifecycle;
 import com.vemo.codereview.webhook.model.GitLabWebhookPayload;
 import com.vemo.codereview.webhook.model.StandardReviewEvent;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -26,6 +29,29 @@ public class GitLabWebhookEventNormalizer {
     public GitLabWebhookEventNormalizer(ObjectMapper objectMapper, IdempotencyKeyBuilder idempotencyKeyBuilder) {
         this.objectMapper = objectMapper;
         this.idempotencyKeyBuilder = idempotencyKeyBuilder;
+    }
+
+    public CodeReviewEventEntity newEvent(StandardReviewEvent event, ProjectProfileEntity project, Date now) {
+        CodeReviewEventEntity eventEntity = new CodeReviewEventEntity();
+        eventEntity.setSourcePlatform(event.getSourcePlatform());
+        eventEntity.setEventType(event.getEventType());
+        eventEntity.setProjectId(project.getId());
+        eventEntity.setProjectName(StringUtils.hasText(project.getProjectName()) ? project.getProjectName() : event.getProjectName());
+        eventEntity.setObjectId(event.getObjectId());
+        eventEntity.setObjectType(event.getObjectType());
+        eventEntity.setOperatorId(event.getOperatorId());
+        eventEntity.setOperatorName(event.getOperatorName());
+        eventEntity.setSubmitBranch(event.getSubmitBranch());
+        eventEntity.setSubmitTime(event.getSubmitTime());
+        eventEntity.setMrState(event.getMrState());
+        eventEntity.setMrHeadSha(event.getMrHeadSha());
+        eventEntity.setMergedSha(event.getMergedSha());
+        eventEntity.setIdempotentKey("p" + project.getId() + "-" + event.getIdempotentKey());
+        eventEntity.setPayloadJson(event.getPayloadJson());
+        eventEntity.setStatus(ReviewEventLifecycle.RECEIVED.name());
+        eventEntity.setCreatedAt(now);
+        eventEntity.setUpdatedAt(now);
+        return eventEntity;
     }
 
     public StandardReviewEvent normalizeMergeRequest(GitLabWebhookPayload payload) {
@@ -94,12 +120,7 @@ public class GitLabWebhookEventNormalizer {
         if (ref == null || ref.trim().isEmpty()) {
             return null;
         }
-        String normalized = ref.trim();
-        String headPrefix = "refs/heads/";
-        if (normalized.startsWith(headPrefix)) {
-            return normalized.substring(headPrefix.length());
-        }
-        return normalized;
+        return GitLabWebhookPayload.branchName(ref.trim());
     }
 
     private Date resolveMergeRequestSubmitTime(GitLabWebhookPayload payload) {
@@ -191,6 +212,15 @@ public class GitLabWebhookEventNormalizer {
 
     private boolean isZeroSha(String sha) {
         return StringUtils.hasText(sha) && sha.trim().matches("0+");
+    }
+
+    public Date updatedAt(String json) {
+        if (json == null) return null;
+        try {
+            return parseTimestamp(objectMapper.readTree(json).path("object_attributes").path("updated_at").asText());
+        } catch (JsonProcessingException ignored) {
+            return null;
+        }
     }
 
     private String writePayload(GitLabWebhookPayload payload) {

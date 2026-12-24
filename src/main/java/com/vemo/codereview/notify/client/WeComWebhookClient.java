@@ -48,7 +48,7 @@ public class WeComWebhookClient {
         try {
             String body = objectMapper.writeValueAsString(message);
             for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-                log.info("WeCom push started. attempt={}, webhook={}", attempt, maskWebhook(url));
+                log.info("WeCom push started. attempt={}", attempt);
                 Request request = new Request.Builder()
                     .url(url)
                     .header("Content-Type", "application/json")
@@ -61,33 +61,31 @@ public class WeComWebhookClient {
                         JsonNode responseJson = responseBody.isEmpty() ? null : objectMapper.readTree(responseBody);
                         Integer errcode = responseJson == null || !responseJson.has("errcode")
                             ? null : responseJson.get("errcode").asInt();
-                        String errmsg = responseJson == null || !responseJson.has("errmsg")
-                            ? "" : responseJson.get("errmsg").asText();
                         boolean success = response.isSuccessful() && (errcode == null || errcode == 0);
                         if (success) {
-                            log.info("WeCom push succeeded. attempt={}, httpStatus={}, errcode={}, errmsg={}",
-                                attempt, response.code(), errcode, errmsg);
+                            log.info("WeCom push succeeded. attempt={}, httpStatus={}, errcode={}",
+                                attempt, response.code(), errcode);
                             return;
                         }
-                        log.warn("WeCom push failed. attempt={}, httpStatus={}, errcode={}, errmsg={}",
-                            attempt, response.code(), errcode, errmsg);
+                        log.warn("WeCom push failed. attempt={}, httpStatus={}, errcode={}",
+                            attempt, response.code(), errcode);
                         if (attempt == MAX_ATTEMPTS) {
                             throw new DomainException("WECOM_PUSH_ERROR",
-                                "WeCom push failed with status=" + response.code() + ", errcode=" + errcode
-                                    + ", errmsg=" + errmsg);
+                                "WeCom push failed with status=" + response.code() + ", errcode=" + errcode);
                         }
                     }
                 } catch (IOException ex) {
-                    log.warn("WeCom push I/O or response parse failure. attempt={}, webhook={}, message={}",
-                        attempt, maskWebhook(url), ex.getMessage());
+                    log.warn("WeCom push I/O or response parse failure. attempt={}", attempt);
                     if (attempt == MAX_ATTEMPTS) {
                         throw new DomainException("WECOM_PUSH_IO_ERROR", "Failed to push WeCom notification");
                     }
                 }
                 sleepBeforeRetry(attempt);
             }
+        } catch (IllegalArgumentException ex) {
+            throw new DomainException("WECOM_WEBHOOK_INVALID", "Invalid WeCom webhook URL");
         } catch (IOException ex) {
-            log.warn("WeCom push request serialization failed. webhook={}, message={}", maskWebhook(url), ex.getMessage());
+            log.warn("WeCom push request serialization failed.");
             throw new DomainException("WECOM_PUSH_IO_ERROR", "Failed to serialize WeCom notification");
         }
     }
@@ -99,14 +97,6 @@ public class WeComWebhookClient {
             Thread.currentThread().interrupt();
             throw new DomainException("WECOM_PUSH_INTERRUPTED", "WeCom push retry interrupted");
         }
-    }
-
-    private String maskWebhook(String webhookUrl) {
-        int queryStart = webhookUrl.indexOf('?');
-        if (queryStart < 0) {
-            return webhookUrl;
-        }
-        return webhookUrl.substring(0, queryStart) + "?...";
     }
 
     private static OkHttpClient buildClient() {

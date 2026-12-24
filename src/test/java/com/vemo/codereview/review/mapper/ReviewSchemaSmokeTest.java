@@ -38,6 +38,20 @@ class ReviewSchemaSmokeTest {
     @Autowired
     private ReviewBatchTaskRelStoreMapper codeReviewBatchTaskRelMapper;
 
+    @Autowired
+    private org.springframework.jdbc.core.JdbcTemplate db;
+
+    @Test
+    void identicalCommentHashesAreUniqueOnlyWithinOneResult() {
+        String sql = "INSERT INTO code_review_comment "
+            + "(result_id,file_path,severity,category,message,comment_hash,created_at) "
+            + "VALUES (?, 'File.java', 'INFO', 'test', 'same', 'same-comment', CURRENT_TIMESTAMP)";
+        assertEquals(1, db.update(sql, 811L));
+        assertEquals(1, db.update(sql, 812L));
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.dao.DuplicateKeyException.class,
+            () -> db.update(sql, 811L));
+    }
+
     @Test
     void shouldInsertAndQueryReviewEntities() {
         Date now = new Date();

@@ -6,7 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.vemo.codereview.CodeReviewerApplication;
+import com.vemo.codereview.review.entity.CodeReviewEventEntity;
 import com.vemo.codereview.review.entity.CodeReviewTaskEntity;
+import com.vemo.codereview.review.mapper.ReviewEventStoreMapper;
 import com.vemo.codereview.review.mapper.ReviewTaskStoreMapper;
 import com.vemo.codereview.review.service.ReviewStateService;
 import java.util.Calendar;
@@ -34,9 +36,54 @@ class ReviewStateServiceTest {
     @Autowired
     private ReviewTaskStoreMapper codeReviewTaskMapper;
 
+    @Autowired
+    private ReviewEventStoreMapper events;
+
     @BeforeEach
     void clearData() {
         codeReviewTaskMapper.delete(null);
+    }
+
+    @Test
+    void pendingTaskInheritsEventOwnershipAndAdvancesLifecycle() {
+        Date now = new Date();
+        CodeReviewEventEntity event = new CodeReviewEventEntity();
+        event.setSourcePlatform("gitlab");
+        event.setProjectId(1001L);
+        event.setEventType("merge_request");
+        event.setObjectType("merge_request");
+        event.setObjectId("77");
+        event.setIdempotentKey("p1001-gitlab-42-merge_request-77");
+        event.setStatus("RECEIVED");
+        event.setCreatedAt(now);
+        event.setUpdatedAt(now);
+        events.insert(event);
+        CodeReviewTaskEntity created = reviewStateService.createPendingTask(event, "MR_REVIEW", "7", "Title", now);
+        CodeReviewTaskEntity task = codeReviewTaskMapper.selectById(created.getId());
+        assertEquals(event.getId(), task.getEventId());
+        assertEquals(event.getProjectId(), task.getProjectId());
+        assertEquals(event.getSourcePlatform(), task.getSourcePlatform());
+        assertEquals("7", task.getTargetId());
+        assertEquals("PENDING", task.getStatus());
+        assertEquals(0, task.getRetryCount());
+        assertEquals("TASK_CREATED", events.selectById(event.getId()).getStatus());
+    }
+
+    @Test
+    void cancellationRequiresExactClaimIncludingNull() {
+        CodeReviewTaskEntity task = insertTask("RUNNING", 0, null);
+        task.setExecutionToken("new-claim");
+        task.setUpdatedAt(new Date(1000));
+        codeReviewTaskMapper.updateById(task);
+        reviewStateService.cancelStale(task.getId(), null);
+        assertEquals("RUNNING", codeReviewTaskMapper.selectById(task.getId()).getStatus());
+        CodeReviewTaskEntity legacy = insertTask("RUNNING", 0, null);
+        legacy.setUpdatedAt(new Date(1000));
+        codeReviewTaskMapper.updateById(legacy);
+        reviewStateService.cancelStale(legacy.getId(), null);
+        CodeReviewTaskEntity canceled = codeReviewTaskMapper.selectById(legacy.getId());
+        assertEquals("CANCELED", canceled.getStatus());
+        assertTrue(canceled.getUpdatedAt().after(legacy.getUpdatedAt()));
     }
 
     @Test

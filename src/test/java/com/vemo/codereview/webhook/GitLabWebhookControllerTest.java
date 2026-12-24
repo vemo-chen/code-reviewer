@@ -204,10 +204,8 @@ class GitLabWebhookControllerTest {
             new QueryWrapper<CodeReviewEventEntity>().eq("object_id", "abcdef123456"));
         Long taskCount = codeReviewTaskMapper.selectCount(new QueryWrapper<CodeReviewTaskEntity>());
 
-        assertNotNull(event);
-        assertEquals("IGNORED", event.getStatus());
-        assertEquals(Long.valueOf(0L), taskCount);
-        assertEquals(project.getId(), event.getProjectId());
+        assertNull(event);
+        assertEquals(Long.valueOf(0L), codeReviewTaskMapper.selectCount(new QueryWrapper<CodeReviewTaskEntity>()));
     }
 
     @Test
@@ -347,10 +345,8 @@ class GitLabWebhookControllerTest {
 
         CodeReviewEventEntity event = codeReviewEventMapper.selectOne(
             new QueryWrapper<CodeReviewEventEntity>().eq("project_id", project.getId()));
-        assertNotNull(event);
-        assertEquals("IGNORED", event.getStatus());
+        assertNull(event);
         assertEquals(Long.valueOf(0L), codeReviewTaskMapper.selectCount(new QueryWrapper<CodeReviewTaskEntity>()));
-        assertEquals(project.getId(), event.getProjectId());
     }
 
     private ProjectProfileEntity insertProject(Long gitlabProjectId, boolean active, boolean aiReviewEnabled) {

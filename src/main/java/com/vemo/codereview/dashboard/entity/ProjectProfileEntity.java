@@ -8,6 +8,7 @@ import lombok.Getter;
 import lombok.Setter;
 
 @TableName("project_profile")
+@lombok.EqualsAndHashCode
 @Getter
 @Setter
 public class ProjectProfileEntity {

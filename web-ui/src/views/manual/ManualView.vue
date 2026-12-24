@@ -65,7 +65,7 @@
               </ul>
               <li>🎭 项目级别的配置</li>
               <ul>
-                <li>支持项目级 Prompt、模型、通知、Webhook Token 、审查分支等独立配置。</li>
+                <li>支持项目级 Prompt、模型、通知、API 凭据、审查分支等独立配置。</li>
               </ul>
               <li>📅 CR评审功能、整改闭环</li>
               <ul>
@@ -129,7 +129,7 @@
               <ul>
                 <li>进入 GitLab 对应项目，打开 <strong>Settings / Integrations</strong>。</li>
                 <li>在 URL 填写系统提供的 Webhook 地址，当前平台回调接口为<code>http://10.12.8.132:8765/api/webhooks/gitlab</code>。</li>
-                <li>在 Secret Token 中填写系统要求的<strong> Access Token</strong>。即上一步在个人Settings里创建的Access Token。</li>
+                <li>在 Secret Token 中填写<strong>仓库 Webhook 密钥</strong>，不能使用 API 凭据。同仓只配置一个 Webhook。</li>
                 <li>勾选你希望触发的事件，至少建议开启 <strong>Push events</strong> 和 <strong>Merge request events</strong>。</li>
                 <div class="webhook-image-block">
                   <el-image
@@ -177,19 +177,19 @@
             <p class="section-index">04</p>
             <div>
               <h2>创建 / 配置项目</h2>
-              <p>项目是系统的业务承载单元，Webhook、Prompt、模型、模板、成员和通知都在项目维度配置。</p>
+              <p>同仓项目共用一个入站 Webhook，各自配置分支、API 凭据、Prompt、模型、模板、成员和通知。</p>
             </div>
           </div>
           <div class="content-card">
             <ol class="manual-steps">
               <li>进入 <strong>项目管理</strong> 页面，点击新建项目。</li>
-              <li>填写项目名称和 GitLab 项目 URL，以及项目对应的AccessToken（即gitlab配置webhook时填写的token），系统会自动解析 GitLab 项目信息。</li>
-              <li>选择参与审查的项目分支（新建时请点击刷新按钮，系统将根据GitLab URL 和 token 自动拉取分支）</li>
+              <li>填写项目名称、GitLab 项目 URL 和本项目的 API 凭据。首次接入设置独立的仓库 Webhook 密钥，同仓后续项目留空。</li>
+              <li>刷新并选择分支。Push 匹配推送分支，MR 匹配目标分支。分支区分大小写，排除优先。留空覆盖全部分支，停用仍占用。如有冲突，请联系原负责人调整后重试。</li>
               <li>指定项目 Owner。项目 Owner 负责审核整改结果。</li>
               <li>配置项目成员。项目成员拥有查看本项目数据和提交复审的权限。</li>
               <li>配置项目模板。项目模板用于区分 Java 后端、前端、Go、通用等不同技术栈项目的默认审查策略。</li>
               <li>打开 <strong>AI 审查</strong> 开关，并在同一卡片里选择项目使用的模型。</li>
-              <li>按需要设置 GitLab Note 回写、企业微信通知、项目 Prompt、项目级 Webhook Token。</li>
+              <li>按需要设置 GitLab Note 回写、企业微信通知、项目 Prompt。</li>
               <div class="webhook-image-block">
                 <el-image
                     :src="wechatPushImage"

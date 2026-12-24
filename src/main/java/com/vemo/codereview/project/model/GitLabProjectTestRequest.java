@@ -7,6 +7,7 @@ import lombok.Setter;
 @Setter
 public class GitLabProjectTestRequest {
 
+    private Long projectId;
     private String gitlabProjectUrl;
     private String gitlabWebhookToken;
 }

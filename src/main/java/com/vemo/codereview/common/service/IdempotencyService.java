@@ -1,56 +1,30 @@
 package com.vemo.codereview.common.service;
 
-import java.time.Duration;
-import java.util.Iterator;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicLong;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.vemo.codereview.review.entity.CodeReviewEventEntity;
+import com.vemo.codereview.review.mapper.ReviewEventStoreMapper;
+import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 @Service
+@RequiredArgsConstructor
 public class IdempotencyService {
 
-    private static final Duration DEFAULT_LOCK_TTL = Duration.ofMinutes(5);
-    private static final String KEY_PREFIX = "code-reviewer:idempotent:";
-    private static final long CLEANUP_INTERVAL = 100L;
+    private final ReviewEventStoreMapper events;
 
-    private final ConcurrentMap<String, Long> localLocks = new ConcurrentHashMap<String, Long>();
-    private final AtomicLong accessCounter = new AtomicLong(0L);
-
-    public boolean tryAcquire(String idempotencyKey) {
-        long now = System.currentTimeMillis();
-        cleanupIfNeeded(now);
-
-        String cacheKey = KEY_PREFIX + idempotencyKey;
-        long expiresAt = now + DEFAULT_LOCK_TTL.toMillis();
-
-        while (true) {
-            Long existing = localLocks.putIfAbsent(cacheKey, expiresAt);
-            if (existing == null) {
-                return true;
-            }
-            if (existing.longValue() <= now) {
-                if (localLocks.replace(cacheKey, existing, expiresAt)) {
-                    return true;
-                }
-                continue;
-            }
+    // Check legacy keys only within this project. The unique index arbitrates concurrent inserts.
+    public boolean insertPushIfAbsent(CodeReviewEventEntity event, String legacyKey) {
+        if (events.selectCount(new QueryWrapper<CodeReviewEventEntity>()
+            .eq("project_id", event.getProjectId())
+            .in("idempotent_key", legacyKey, event.getIdempotentKey())) > 0) {
             return false;
         }
-    }
-
-    private void cleanupIfNeeded(long now) {
-        if (accessCounter.incrementAndGet() % CLEANUP_INTERVAL != 0) {
-            return;
-        }
-        Iterator<Map.Entry<String, Long>> iterator = localLocks.entrySet().iterator();
-        while (iterator.hasNext()) {
-            Map.Entry<String, Long> entry = iterator.next();
-            Long expiresAt = entry.getValue();
-            if (expiresAt != null && expiresAt.longValue() <= now) {
-                iterator.remove();
-            }
+        try {
+            events.insert(event);
+            return true;
+        } catch (DuplicateKeyException duplicate) {
+            return false;
         }
     }
 }

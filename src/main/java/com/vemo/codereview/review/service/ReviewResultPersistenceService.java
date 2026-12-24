@@ -2,6 +2,9 @@ package com.vemo.codereview.review.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.vemo.codereview.dashboard.entity.ProjectProfileEntity;
+import com.vemo.codereview.dashboard.mapper.ProjectProfileMapper;
+import com.vemo.codereview.project.service.ProjectBranchReviewPolicy;
 import com.vemo.codereview.llm.model.ChatCompletionResponse;
 import com.vemo.codereview.review.entity.CodeReviewCommentCodeSnapshotEntity;
 import com.vemo.codereview.review.entity.CodeReviewCommentEntity;
@@ -25,10 +28,10 @@ import com.vemo.codereview.review.model.ReviewFileContext;
 import com.vemo.codereview.review.model.ReviewSummary;
 import java.util.Date;
 import java.util.List;
+import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.util.StringUtils;
 
 @Slf4j
 @Service
@@ -39,13 +42,22 @@ public class ReviewResultPersistenceService {
     private final ReviewCommentCodeSnapshotMapper codeSnapshotMapper;
     private final ReviewEventStoreMapper eventMapper;
     private final ReviewTaskStoreMapper taskMapper;
+    private final ProjectProfileMapper projects;
+    private final ProjectBranchReviewPolicy branchPolicy;
+    private final ReviewStateService stateService;
 
     public ReviewResultPersistenceService(
         ReviewResultStoreMapper codeReviewResultMapper,
         ReviewCommentStoreMapper codeReviewCommentMapper,
         ReviewCommentCodeSnapshotMapper codeSnapshotMapper,
         ReviewEventStoreMapper eventMapper,
-        ReviewTaskStoreMapper taskMapper) {
+        ReviewTaskStoreMapper taskMapper,
+        ProjectProfileMapper projects,
+        ProjectBranchReviewPolicy branchPolicy,
+        ReviewStateService stateService) {
+        this.projects = projects;
+        this.branchPolicy = branchPolicy;
+        this.stateService = stateService;
         this.codeReviewResultMapper = codeReviewResultMapper;
         this.codeReviewCommentMapper = codeReviewCommentMapper;
         this.codeSnapshotMapper = codeSnapshotMapper;
@@ -232,55 +244,45 @@ public class ReviewResultPersistenceService {
     }
 
     private MrReviewCompletion prepareMrReviewCompletion(Long taskId, String expectedHead, String expectedExecutionToken) {
-        CodeReviewTaskEntity initial = taskMapper.selectById(taskId);
         MrReviewCompletion completion = new MrReviewCompletion();
-        if (initial == null || initial.getEventId() == null) {
-            logResultDiscarded(taskId, "TASK_OR_EVENT_MISSING", null, null, null, false);
-            return completion;
-        }
-        CodeReviewEventEntity event = eventMapper.selectOne(new QueryWrapper<CodeReviewEventEntity>()
-            .eq("id", initial.getEventId()).last("FOR UPDATE"));
-        CodeReviewTaskEntity task = taskMapper.selectOne(new QueryWrapper<CodeReviewTaskEntity>()
-            .eq("id", taskId).last("FOR UPDATE"));
-        if (event == null || task == null) {
-            logResultDiscarded(taskId, "TASK_OR_EVENT_MISSING", null, null,
-                task == null ? null : task.getStatus(), false);
-            return completion;
-        }
-        boolean tokenMatched = matchesExecutionToken(expectedExecutionToken, task.getExecutionToken());
-        if (!ReviewTaskLifecycle.RUNNING.name().equals(task.getStatus())) {
-            logResultDiscarded(taskId, "STATUS_CHANGED", expectedHead, event.getMrHeadSha(),
-                task.getStatus(), tokenMatched);
-            return completion;
-        }
-        if (!tokenMatched) {
-            logResultDiscarded(taskId, "EXECUTION_TOKEN_MISMATCH", expectedHead, event.getMrHeadSha(),
-                task.getStatus(), false);
-            return completion;
-        }
-        if (!equals(expectedHead, event.getMrHeadSha())) {
-            logResultDiscarded(taskId, "MR_HEAD_CHANGED", expectedHead, event.getMrHeadSha(),
-                task.getStatus(), true);
-            return completion;
-        }
-        completion.setCompleted(true);
+        completion.setCompleted(lockCompletion(taskId, expectedExecutionToken, true, expectedHead) != null);
         return completion;
     }
 
     private CodeReviewTaskEntity prepareTaskCompletion(Long taskId, String expectedExecutionToken) {
+        return lockCompletion(taskId, expectedExecutionToken, false, null);
+    }
+
+    private CodeReviewTaskEntity lockCompletion(Long taskId, String expectedToken, boolean mr, String expectedHead) {
+        CodeReviewTaskEntity initial = taskMapper.selectById(taskId);
+        if (initial == null || initial.getEventId() == null || initial.getProjectId() == null) {
+            logResultDiscarded(taskId, "TASK_OR_EVENT_MISSING", expectedHead, null, null, false);
+            return null;
+        }
+        // Keep the project, event and execution claim stable until the result is committed.
+        ProjectProfileEntity project = projects.selectOne(new QueryWrapper<ProjectProfileEntity>()
+            .eq("id", initial.getProjectId()).last("FOR UPDATE"));
+        CodeReviewEventEntity event = eventMapper.selectOne(new QueryWrapper<CodeReviewEventEntity>()
+            .eq("id", initial.getEventId()).last("FOR UPDATE"));
         CodeReviewTaskEntity task = taskMapper.selectOne(new QueryWrapper<CodeReviewTaskEntity>()
             .eq("id", taskId).last("FOR UPDATE"));
-        if (task == null) {
-            logResultDiscarded(taskId, "TASK_MISSING", null, null, null, false);
+        if (task == null || !ReviewTaskLifecycle.RUNNING.name().equals(task.getStatus())
+            || !initial.getEventId().equals(task.getEventId()) || !initial.getProjectId().equals(task.getProjectId())) {
+            logResultDiscarded(taskId, "CLAIM_CHANGED", expectedHead, null,
+                task == null ? null : task.getStatus(), false);
             return null;
         }
-        boolean tokenMatched = matchesExecutionToken(expectedExecutionToken, task.getExecutionToken());
-        if (!ReviewTaskLifecycle.RUNNING.name().equals(task.getStatus())) {
-            logResultDiscarded(taskId, "STATUS_CHANGED", null, null, task.getStatus(), tokenMatched);
+        if (!Objects.equals(expectedToken, task.getExecutionToken())) {
+            logResultDiscarded(taskId, "EXECUTION_TOKEN_MISMATCH", expectedHead, null, task.getStatus(), false);
             return null;
         }
-        if (!tokenMatched) {
-            logResultDiscarded(taskId, "EXECUTION_TOKEN_MISMATCH", null, null, task.getStatus(), false);
+        if (!branchPolicy.ownsEvent(project, event)) {
+            stateService.cancelStale(taskId, expectedToken);
+            logResultDiscarded(taskId, "OWNERSHIP_CHANGED", expectedHead, null, task.getStatus(), true);
+            return null;
+        }
+        if (mr && !equals(expectedHead, event.getMrHeadSha())) {
+            logResultDiscarded(taskId, "MR_HEAD_CHANGED", expectedHead, event.getMrHeadSha(), task.getStatus(), true);
             return null;
         }
         return task;
@@ -291,13 +293,6 @@ public class ReviewResultPersistenceService {
         log.info("review task result discarded before persistence. taskId={}, reason={}, expectedHead={}, "
                 + "currentHead={}, taskStatus={}, executionTokenMatched={}",
             taskId, reason, expectedHead, currentHead, taskStatus, executionTokenMatched);
-    }
-
-    private boolean matchesExecutionToken(String expectedExecutionToken, String currentExecutionToken) {
-        if (!StringUtils.hasText(expectedExecutionToken)) {
-            return true;
-        }
-        return expectedExecutionToken.equals(currentExecutionToken);
     }
 
     private void finishMrReview(Long taskId, CodeReviewResultEntity result, MrReviewCompletion completion) {
@@ -332,7 +327,8 @@ public class ReviewResultPersistenceService {
         taskMapper.update(null, taskWrapper);
         event.setStatus(ReviewEventLifecycle.PROCESSED.name());
         event.setUpdatedAt(new Date());
-        eventMapper.updateById(event);
+        eventMapper.update(null, new UpdateWrapper<CodeReviewEventEntity>().eq("id", event.getId())
+            .set("status", event.getStatus()).set("updated_at", event.getUpdatedAt()));
         completion.setResult(result);
     }
 

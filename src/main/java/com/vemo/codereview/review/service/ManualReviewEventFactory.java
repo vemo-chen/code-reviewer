@@ -4,6 +4,7 @@ import com.vemo.codereview.dashboard.entity.ProjectProfileEntity;
 import com.vemo.codereview.platform.gitlab.model.GitLabCommitPayload;
 import com.vemo.codereview.review.entity.CodeReviewEventEntity;
 import com.vemo.codereview.review.model.ReviewEventLifecycle;
+import com.vemo.codereview.webhook.support.IdempotencyKeyBuilder;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
@@ -20,9 +21,11 @@ import org.springframework.util.StringUtils;
 public class ManualReviewEventFactory {
 
     private final ObjectMapper objectMapper;
+    private final IdempotencyKeyBuilder keys;
 
-    public ManualReviewEventFactory(ObjectMapper objectMapper) {
+    public ManualReviewEventFactory(ObjectMapper objectMapper, IdempotencyKeyBuilder keys) {
         this.objectMapper = objectMapper;
+        this.keys = keys;
     }
 
     public CodeReviewEventEntity buildCommitEvent(
@@ -44,21 +47,12 @@ public class ManualReviewEventFactory {
         event.setOperatorName(resolveSubmitterName(commit));
         event.setSubmitBranch(normalize(submitBranch));
         event.setSubmitTime(resolveSubmitTime(commit));
-        event.setIdempotentKey(buildIdempotentKey(project == null ? null : project.getId(), commit == null ? null : commit.getId()));
+        event.setIdempotentKey(keys.buildForManualCommit(event.getProjectId(), event.getSubmitBranch(), event.getObjectId()));
         event.setPayloadJson(buildPayloadJson(project, commit, submitBranch, operatorUserId, operatorName));
         event.setStatus(ReviewEventLifecycle.RECEIVED.name());
         event.setCreatedAt(now);
         event.setUpdatedAt(now);
         return event;
-    }
-
-    private String buildIdempotentKey(Long projectId, String commitSha) {
-        return new StringBuilder("manual")
-            .append('-')
-            .append(projectId == null ? "no-project" : projectId)
-            .append("-push-")
-            .append(StringUtils.hasText(commitSha) ? commitSha.trim() : "no-commit")
-            .toString();
     }
 
     private String buildPayloadJson(

@@ -82,11 +82,13 @@ public class ProjectController {
 
     @PostMapping("/gitlab/test")
     public ApiResponse<GitLabProjectTestResponse> testGitLab(@RequestBody GitLabProjectTestRequest request) {
+        projectService.resolveSavedToken(request);
         return ApiResponse.success(projectGitLabTestService.test(request));
     }
 
     @PostMapping("/gitlab/branches")
     public ApiResponse<List<GitLabBranchOptionResponse>> listGitLabBranches(@RequestBody GitLabProjectTestRequest request) {
+        projectService.resolveSavedToken(request);
         return ApiResponse.success(projectGitLabBranchService.listBranches(request));
     }
 

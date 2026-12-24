@@ -11,6 +11,7 @@ import com.vemo.codereview.project.model.ProjectCustomReviewBatchRequest;
 import com.vemo.codereview.project.model.ProjectCustomReviewBatchResponse;
 import com.vemo.codereview.project.service.ProjectBranchReviewPolicy;
 import com.vemo.codereview.project.service.GitLabProjectResolver;
+import com.vemo.codereview.project.service.GitLabRepositoryService;
 import com.vemo.codereview.review.entity.CodeReviewBatchEntity;
 import com.vemo.codereview.review.entity.CodeReviewBatchTaskRelEntity;
 import com.vemo.codereview.review.entity.CodeReviewEventEntity;
@@ -26,15 +27,15 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TimeZone;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 @Service
+@RequiredArgsConstructor
 public class ProjectCustomReviewBatchService {
 
     private static final String TASK_TYPE_PUSH_REVIEW = "PUSH_REVIEW";
@@ -42,6 +43,7 @@ public class ProjectCustomReviewBatchService {
     private static final String MODE_FORCE_REREVIEW = "FORCE_REREVIEW";
 
     private final GitLabReviewTargetService gitLabReviewTargetService;
+    private final GitLabRepositoryService repositories;
     private final GitLabProjectResolver gitLabProjectResolver;
     private final ReviewTaskStoreMapper codeReviewTaskMapper;
     private final ReviewEventStoreMapper codeReviewEventMapper;
@@ -53,44 +55,36 @@ public class ProjectCustomReviewBatchService {
     private final CurrentUserService currentUserService;
     private final ProjectBranchReviewPolicy projectBranchReviewPolicy;
 
-    public ProjectCustomReviewBatchService(
-        GitLabReviewTargetService gitLabReviewTargetService,
-        GitLabProjectResolver gitLabProjectResolver,
-        ReviewTaskStoreMapper codeReviewTaskMapper,
-        ReviewEventStoreMapper codeReviewEventMapper,
-        ReviewBatchStoreMapper codeReviewBatchMapper,
-        ReviewBatchTaskRelStoreMapper codeReviewBatchTaskRelMapper,
-        ReviewTaskManualRetryService reviewTaskManualRetryService,
-        ReviewStateService reviewStateService,
-        ManualReviewEventFactory manualReviewEventFactory,
-        CurrentUserService currentUserService,
-        ProjectBranchReviewPolicy projectBranchReviewPolicy) {
-        this.gitLabReviewTargetService = gitLabReviewTargetService;
-        this.gitLabProjectResolver = gitLabProjectResolver;
-        this.codeReviewTaskMapper = codeReviewTaskMapper;
-        this.codeReviewEventMapper = codeReviewEventMapper;
-        this.codeReviewBatchMapper = codeReviewBatchMapper;
-        this.codeReviewBatchTaskRelMapper = codeReviewBatchTaskRelMapper;
-        this.reviewTaskManualRetryService = reviewTaskManualRetryService;
-        this.reviewStateService = reviewStateService;
-        this.manualReviewEventFactory = manualReviewEventFactory;
-        this.currentUserService = currentUserService;
-        this.projectBranchReviewPolicy = projectBranchReviewPolicy;
-    }
-
-    @Transactional(rollbackFor = Exception.class)
     public ProjectCustomReviewBatchResponse createBatch(
         ProjectProfileEntity project,
         ProjectCustomReviewBatchRequest request) {
         if (project == null || project.getId() == null) {
             throw new DomainException("PROJECT_NOT_FOUND", "Project not found");
         }
+        requireManager(project);
         validateProject(project);
 
         ParsedRequest parsedRequest = parseRequest(request);
         List<String> branches = resolveBranches(project, parsedRequest);
         LinkedHashMap<String, CommitCandidate> commitCandidates = loadCommitCandidates(project, branches, parsedRequest);
 
+        repositories.prepareExisting(project);
+        return repositories.write(() -> {
+            ProjectProfileEntity current = repositories.lockCurrentProject(project, null);
+            requireManager(current);
+            repositories.validate(current, null, false);
+            return persistBatch(current, parsedRequest, branches, commitCandidates);
+        });
+    }
+
+    private void requireManager(ProjectProfileEntity project) {
+        if (!currentUserService.isAdmin() && !currentUserService.requireCurrentUserId().equals(project.getOwnerUserId())) {
+            throw new DomainException("AUTH_FORBIDDEN", "Only admin or project owner can create a batch");
+        }
+    }
+
+    private ProjectCustomReviewBatchResponse persistBatch(ProjectProfileEntity project, ParsedRequest parsedRequest,
+            List<String> branches, LinkedHashMap<String, CommitCandidate> commitCandidates) {
         Date now = new Date();
         Long currentUserId = currentUserService.requireCurrentUserId();
         String currentUserName = currentUserService.requireCurrentUserDisplayName();
@@ -101,7 +95,7 @@ public class ProjectCustomReviewBatchService {
         batch.setReviewMode(parsedRequest.reviewMode);
         batch.setStartTime(parsedRequest.startTime);
         batch.setEndTime(parsedRequest.endTime);
-        batch.setBranchScope(joinBranches(branches));
+        batch.setBranchScope(branches.isEmpty() ? null : String.join(",", branches));
         batch.setStatus("RUNNING");
         batch.setCreatedBy(currentUserId);
         batch.setCreatedByName(currentUserName);
@@ -125,7 +119,7 @@ public class ProjectCustomReviewBatchService {
 
         for (CommitCandidate candidate : commitCandidates.values()) {
             try {
-                CodeReviewTaskEntity existingTask = findExistingCommitTask(project.getId(), candidate.commitSha);
+                CodeReviewTaskEntity existingTask = findExistingCommitTask(project, candidate.commitSha);
                 if (existingTask == null) {
                     CodeReviewTaskEntity createdTask = createTaskForCommit(project, candidate, currentUserId, currentUserName, now);
                     insertBatchTaskRel(batch.getId(), createdTask.getId(), candidate, "CREATED", "Task created from custom review batch", now);
@@ -141,37 +135,27 @@ public class ProjectCustomReviewBatchService {
                     continue;
                 }
 
-                if (ReviewTaskLifecycle.SUCCESS.name().equals(status)) {
-                    if (MODE_FORCE_REREVIEW.equals(parsedRequest.reviewMode)) {
-                        reviewTaskManualRetryService.resetAndDispatch(existingTask);
-                        insertBatchTaskRel(batch.getId(), existingTask.getId(), candidate, "RETRIED",
-                            "Existing reviewed task was resubmitted", now);
-                        retriedTaskCount++;
-                    } else {
-                        insertBatchTaskRel(batch.getId(), existingTask.getId(), candidate, "SKIPPED_REVIEWED",
-                            "Existing reviewed task was skipped", now);
-                        skippedReviewedCount++;
-                    }
-                    continue;
+                boolean reviewed = ReviewTaskLifecycle.SUCCESS.name().equals(status);
+                boolean failed = ReviewTaskLifecycle.FAILED.name().equals(status)
+                    || ReviewTaskLifecycle.CANCELED.name().equals(status);
+                if (!reviewed && !failed) {
+                    insertBatchTaskRel(batch.getId(), existingTask.getId(), candidate, "SKIPPED_RUNNING",
+                        "Task status is not eligible for custom review", now);
+                    skippedRunningCount++;
+                } else if (MODE_FORCE_REREVIEW.equals(parsedRequest.reviewMode)) {
+                    reviewTaskManualRetryService.resetAndDispatch(existingTask);
+                    insertBatchTaskRel(batch.getId(), existingTask.getId(), candidate, "RETRIED",
+                        reviewed ? "Existing reviewed task was resubmitted" : "Existing failed or canceled task was resubmitted", now);
+                    retriedTaskCount++;
+                } else if (reviewed) {
+                    insertBatchTaskRel(batch.getId(), existingTask.getId(), candidate, "SKIPPED_REVIEWED",
+                        "Existing reviewed task was skipped", now);
+                    skippedReviewedCount++;
+                } else {
+                    insertBatchTaskRel(batch.getId(), existingTask.getId(), candidate, "SKIPPED_FAILED",
+                        "Existing failed or canceled task was skipped", now);
+                    skippedFailedCount++;
                 }
-
-                if (ReviewTaskLifecycle.FAILED.name().equals(status)) {
-                    if (MODE_FORCE_REREVIEW.equals(parsedRequest.reviewMode)) {
-                        reviewTaskManualRetryService.resetAndDispatch(existingTask);
-                        insertBatchTaskRel(batch.getId(), existingTask.getId(), candidate, "RETRIED",
-                            "Existing failed task was resubmitted", now);
-                        retriedTaskCount++;
-                    } else {
-                        insertBatchTaskRel(batch.getId(), existingTask.getId(), candidate, "SKIPPED_FAILED",
-                            "Existing failed task was skipped", now);
-                        skippedFailedCount++;
-                    }
-                    continue;
-                }
-
-                insertBatchTaskRel(batch.getId(), existingTask.getId(), candidate, "SKIPPED_RUNNING",
-                    "Task status is not eligible for custom review", now);
-                skippedRunningCount++;
             } catch (RuntimeException ex) {
                 failedCount++;
             }
@@ -201,6 +185,9 @@ public class ProjectCustomReviewBatchService {
     }
 
     private void validateProject(ProjectProfileEntity project) {
+        if (Boolean.FALSE.equals(project.getActive())) {
+            throw new DomainException("PROJECT_DISABLED", "项目已停用。");
+        }
         if (project.getGitlabProjectId() == null) {
             throw new DomainException("PROJECT_GITLAB_ID_REQUIRED", "GitLab project id is required");
         }
@@ -237,7 +224,8 @@ public class ProjectCustomReviewBatchService {
         parsed.reviewMode = reviewMode;
         parsed.gitLabSince = formatGitLabDateTime(startTime);
         parsed.gitLabUntil = formatGitLabDateTime(endTime);
-        parsed.requestedBranches = normalizeRequestedBranches(request.getReviewBranches());
+        parsed.requestedBranches = request.getReviewBranches() == null
+            ? Collections.emptyList() : request.getReviewBranches();
         return parsed;
     }
 
@@ -259,7 +247,7 @@ public class ProjectCustomReviewBatchService {
             }
         }
         return projectBranchReviewPolicy.resolveBranches(
-            project, new ArrayList<String>(parsedRequest.requestedBranches), availableBranches);
+            project, parsedRequest.requestedBranches, availableBranches);
     }
 
     private LinkedHashMap<String, CommitCandidate> loadCommitCandidates(
@@ -299,9 +287,9 @@ public class ProjectCustomReviewBatchService {
         return result;
     }
 
-    private CodeReviewTaskEntity findExistingCommitTask(Long projectId, String commitSha) {
+    private CodeReviewTaskEntity findExistingCommitTask(ProjectProfileEntity project, String commitSha) {
         QueryWrapper<CodeReviewTaskEntity> wrapper = new QueryWrapper<CodeReviewTaskEntity>();
-        wrapper.eq("project_id", projectId)
+        wrapper.eq("project_id", project.getId())
             .eq("task_type", TASK_TYPE_PUSH_REVIEW)
             .eq("target_id", commitSha)
             .orderByDesc("id");
@@ -309,7 +297,10 @@ public class ProjectCustomReviewBatchService {
         if (tasks == null) return null;
         for (CodeReviewTaskEntity task : tasks) {
             CodeReviewEventEntity event = task.getEventId() == null ? null : codeReviewEventMapper.selectById(task.getEventId());
-            if (event != null && "commit".equalsIgnoreCase(event.getObjectType())) return task;
+            if (event != null && "commit".equalsIgnoreCase(event.getObjectType())
+                && projectBranchReviewPolicy.ownsEvent(project, event)) {
+                return task;
+            }
         }
         return null;
     }
@@ -330,20 +321,8 @@ public class ProjectCustomReviewBatchService {
         );
         codeReviewEventMapper.insert(event);
 
-        CodeReviewTaskEntity task = new CodeReviewTaskEntity();
-        task.setEventId(event.getId());
-        task.setTaskType(TASK_TYPE_PUSH_REVIEW);
-        task.setSourcePlatform(StringUtils.hasText(project.getSourcePlatform()) ? project.getSourcePlatform().trim() : "gitlab");
-        task.setProjectId(project.getId());
-        task.setTargetId(candidate.commitSha);
-        task.setTargetTitle(resolveTaskTitle(candidate.commit));
-        task.setStatus(ReviewTaskLifecycle.PENDING.name());
-        task.setRetryCount(0);
-        task.setCreatedAt(now);
-        task.setUpdatedAt(now);
-        codeReviewTaskMapper.insert(task);
-        reviewStateService.markEventTaskCreated(event);
-        return task;
+        return reviewStateService.createPendingTask(event, TASK_TYPE_PUSH_REVIEW,
+            candidate.commitSha, resolveTaskTitle(candidate.commit), now);
     }
 
     private void insertBatchTaskRel(
@@ -363,36 +342,6 @@ public class ProjectCustomReviewBatchService {
         rel.setCreatedAt(now);
         rel.setUpdatedAt(now);
         codeReviewBatchTaskRelMapper.insert(rel);
-    }
-
-    private LinkedHashSet<String> normalizeRequestedBranches(List<String> reviewBranches) {
-        LinkedHashSet<String> branches = new LinkedHashSet<String>();
-        if (reviewBranches == null || reviewBranches.isEmpty()) {
-            return branches;
-        }
-        for (String branch : reviewBranches) {
-            if (StringUtils.hasText(branch)) {
-                branches.add(branch.trim());
-            }
-        }
-        return branches;
-    }
-
-    private String joinBranches(List<String> branches) {
-        if (branches == null || branches.isEmpty()) {
-            return null;
-        }
-        StringBuilder builder = new StringBuilder();
-        for (String branch : branches) {
-            if (!StringUtils.hasText(branch)) {
-                continue;
-            }
-            if (builder.length() > 0) {
-                builder.append(',');
-            }
-            builder.append(branch.trim());
-        }
-        return builder.length() == 0 ? null : builder.toString();
     }
 
     private Date parseUserDateTime(String raw, String errorCode) {
@@ -440,7 +389,7 @@ public class ProjectCustomReviewBatchService {
         private String reviewMode;
         private String gitLabSince;
         private String gitLabUntil;
-        private LinkedHashSet<String> requestedBranches = new LinkedHashSet<String>();
+        private List<String> requestedBranches;
     }
 
     private static class CommitCandidate {

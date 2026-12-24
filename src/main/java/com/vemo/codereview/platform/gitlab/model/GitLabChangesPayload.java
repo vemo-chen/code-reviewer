@@ -13,7 +13,19 @@ public class GitLabChangesPayload {
     private Long id;
     private Long iid;
     private String title;
+    private String sha;
+    @JsonProperty("diff_refs")
+    private DiffRefs diffRefs;
+    @JsonProperty("target_branch")
+    private String targetBranch;
     private List<Change> changes = new ArrayList<Change>();
+
+    @Getter
+    @Setter
+    public static class DiffRefs {
+        @JsonProperty("head_sha")
+        private String headSha;
+    }
 
     @Getter
     @Setter

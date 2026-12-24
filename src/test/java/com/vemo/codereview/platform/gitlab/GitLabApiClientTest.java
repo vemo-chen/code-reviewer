@@ -136,7 +136,9 @@ class GitLabApiClientTest {
     void shouldFetchMergeRequestChanges() throws Exception {
         mockWebServer.enqueue(new MockResponse()
             .setHeader("Content-Type", "application/json")
-            .setBody("{\"id\":501,\"iid\":7,\"title\":\"Add review pipeline\",\"changes\":[{\"old_path\":\"src/A.java\",\"new_path\":\"src/A.java\",\"diff\":\"@@ -1 +1 @@\",\"new_file\":false,\"deleted_file\":false,\"renamed_file\":false}]}"));
+            .setBody("{\"id\":501,\"iid\":7,\"title\":\"Add review pipeline\",\"target_branch\":\"main\","
+                + "\"sha\":\"current\",\"diff_refs\":{\"head_sha\":\"diff-head\"},"
+                + "\"changes\":[{\"old_path\":\"src/A.java\",\"new_path\":\"src/A.java\",\"diff\":\"@@ -1 +1 @@\",\"new_file\":false,\"deleted_file\":false,\"renamed_file\":false}]}"));
 
         GitLabChangesPayload response = gitLabApiClient.getMergeRequestChanges(
             mockWebServer.url("").toString(),
@@ -149,6 +151,9 @@ class GitLabApiClientTest {
         assertEquals("/api/v4/projects/1001/merge_requests/7/changes", request.getPath());
         assertEquals("gitlab-access-token", request.getHeader("PRIVATE-TOKEN"));
         assertEquals(Long.valueOf(501L), response.getId());
+        assertEquals("main", response.getTargetBranch());
+        assertEquals("current", response.getSha());
+        assertEquals("diff-head", response.getDiffRefs().getHeadSha());
         assertEquals(1, response.getChanges().size());
         assertEquals("src/A.java", response.getChanges().get(0).getNewPath());
         assertEquals(Boolean.FALSE, response.getChanges().get(0).getNewFile());

@@ -13,6 +13,7 @@ public class ProjectUpsertRequest {
     private Long gitlabProjectId;
     private String gitlabProjectUrl;
     private String gitlabWebhookToken;
+    private String repositoryWebhookSecret;
     private String reviewBranches;
     private String excludedReviewBranches;
     private Long ownerUserId;

@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS code_review_event (
     submit_branch VARCHAR(255),
     submit_time DATETIME,
     mr_state VARCHAR(16),
+    mr_superseded_at_ms BIGINT,
     mr_head_sha VARCHAR(64),
     merged_sha VARCHAR(64),
     idempotent_key VARCHAR(128) NOT NULL,
@@ -20,6 +21,8 @@ CREATE TABLE IF NOT EXISTS code_review_event (
     updated_at DATETIME NOT NULL,
     UNIQUE KEY uk_review_event_idempotent_key (idempotent_key),
     KEY idx_review_event_project (project_id),
+    KEY idx_event_project_object (project_id, object_type, object_id),
+    KEY idx_event_project_branch (project_id, object_type, submit_branch, updated_at),
     KEY idx_review_event_status (status),
     KEY idx_review_event_submit_time (submit_time)
 );
@@ -63,7 +66,7 @@ CREATE TABLE IF NOT EXISTS code_review_batch (
     review_mode VARCHAR(32) NOT NULL,
     start_time DATETIME NOT NULL,
     end_time DATETIME NOT NULL,
-    branch_scope VARCHAR(1000),
+    branch_scope MEDIUMTEXT,
     status VARCHAR(32) NOT NULL,
     created_by BIGINT,
     created_by_name VARCHAR(64),
@@ -150,7 +153,7 @@ CREATE TABLE IF NOT EXISTS code_review_comment (
     is_posted TINYINT(1) NOT NULL DEFAULT 0,
     posted_at DATETIME,
     created_at DATETIME NOT NULL,
-    UNIQUE KEY uk_review_comment_hash (comment_hash),
+    UNIQUE KEY uk_review_comment_hash (result_id, comment_hash),
     KEY idx_review_comment_result (result_id)
 );
 
@@ -225,6 +228,14 @@ CREATE TABLE IF NOT EXISTS daily_report_record (
     KEY idx_daily_report_project_date (project_id, report_date)
 );
 
+CREATE TABLE IF NOT EXISTS gitlab_repository (
+    origin VARCHAR(300) NOT NULL,
+    gitlab_project_id BIGINT NOT NULL,
+    webhook_hash CHAR(64),
+    legacy_webhook_hash CHAR(64),
+    PRIMARY KEY (origin, gitlab_project_id)
+);
+
 CREATE TABLE IF NOT EXISTS project_profile (
     id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
     project_key VARCHAR(64) NOT NULL,
@@ -249,7 +260,7 @@ CREATE TABLE IF NOT EXISTS project_profile (
     created_at DATETIME NOT NULL,
     updated_at DATETIME NOT NULL,
     UNIQUE KEY uk_project_profile_key (project_key),
-    UNIQUE KEY uk_project_profile_gitlab_id (source_platform, gitlab_project_id),
+    KEY idx_project_profile_gitlab_id (source_platform, gitlab_project_id),
     KEY idx_project_profile_active (active)
 );
 

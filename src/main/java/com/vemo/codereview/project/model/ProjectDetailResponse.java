@@ -14,7 +14,7 @@ public class ProjectDetailResponse {
     private String sourcePlatform;
     private Long gitlabProjectId;
     private String gitlabProjectUrl;
-    private String gitlabWebhookToken;
+    private boolean apiTokenConfigured;
     private String reviewBranches;
     private String excludedReviewBranches;
     private Long ownerUserId;
@@ -26,7 +26,7 @@ public class ProjectDetailResponse {
     private Boolean reviewContextEnabled;
     private Boolean gitlabNoteEnabled;
     private Boolean wecomNotifyEnabled;
-    private String wecomWebhookUrl;
+    private boolean wecomWebhookConfigured;
     private String promptContent;
     private Boolean active;
     private Date createdAt;

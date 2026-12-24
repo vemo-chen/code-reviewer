@@ -96,6 +96,24 @@ class GitLabMergedMrCommitNoteTest {
     }
 
     @Test
+    void noteFailureAfterCommitDoesNotRollBackDeduplication() throws Exception {
+        ProjectProfileEntity project = insertProject(1001L, true);
+        insertResult(insertSuccessfulMrTask(project, insertSuccessfulMrEvent(project)));
+        org.mockito.Mockito.doAnswer(call -> {
+            org.junit.jupiter.api.Assertions.assertFalse(
+                org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+            throw new IllegalStateException("synthetic");
+        }).when(gitLabCommentPublisher).publishMergedMrCommit(eq(project.getGitlabProjectUrl()), eq(1001L),
+            eq("merge-sha"), eq("Review lifecycle"), eq("test-cr"), org.mockito.ArgumentMatchers.any(), eq("test-gitlab-token"));
+        String payload = mergePushPayload(1001L, "test-cr", "c2", "merge-sha");
+        deliver(payload);
+        deliver(payload);
+        assertEquals(2L, codeReviewEventMapper.selectCount(null));
+        verify(gitLabCommentPublisher, times(1)).publishMergedMrCommit(eq(project.getGitlabProjectUrl()), eq(1001L),
+            eq("merge-sha"), eq("Review lifecycle"), eq("test-cr"), org.mockito.ArgumentMatchers.any(), eq("test-gitlab-token"));
+    }
+
+    @Test
     void shouldNotPublishMergeCommitNoteWhenProjectGitLabNoteIsDisabled() throws Exception {
         ProjectProfileEntity project = insertProject(1001L, false);
         CodeReviewEventEntity mrEvent = insertSuccessfulMrEvent(project);
