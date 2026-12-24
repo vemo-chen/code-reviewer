@@ -20,7 +20,6 @@ export function projectFormValues(project?: ProjectItem, members: number[] = [])
     sourcePlatform: project?.sourcePlatform || "gitlab",
     gitlabProjectUrl: project?.gitlabProjectUrl || "",
     gitlabWebhookToken: "",
-    repositoryWebhookSecret: "",
     wecomWebhookUrl: "",
     reviewBranches: parseBranches(project?.reviewBranches),
     excludedReviewBranches: parseBranches(project?.excludedReviewBranches),

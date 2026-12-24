@@ -2,6 +2,18 @@ package com.vemo.codereview.project;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.times;
+
+import com.vemo.codereview.common.exception.DomainException;
+import com.vemo.codereview.platform.gitlab.client.GitLabWebhookClient;
+import org.mockito.ArgumentCaptor;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -67,6 +79,12 @@ class ProjectControllerTest {
     @MockBean
     private GitLabProjectResolver gitLabProjectResolver;
 
+    @MockBean
+    private GitLabWebhookClient webhooks;
+
+    private static final String ORIGIN = "http://gitlab.example.com";
+    private static final String URL = ORIGIN + "/group/mas-core";
+
     @Autowired
     private JdbcTemplate db;
 
@@ -98,7 +116,6 @@ class ProjectControllerTest {
             + "\"projectName\":\"MAS Core\","
             + "\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\","
             + "\"gitlabWebhookToken\":\"project-token\","
-            + "\"repositoryWebhookSecret\":\"test-inbound-only\","
             + "\"ownerUserId\":2,"
             + "\"memberUserIds\":[2],"
             + "\"aiReviewEnabled\":false,"
@@ -136,7 +153,6 @@ class ProjectControllerTest {
             + "\"projectName\":\"MAS Core Updated\","
             + "\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core-updated\","
             + "\"gitlabWebhookToken\":\"project-token\","
-            + "\"repositoryWebhookSecret\":\"test-inbound-only\","
             + "\"ownerUserId\":2,"
             + "\"memberUserIds\":[2],"
             + "\"aiReviewEnabled\":false,"
@@ -188,7 +204,6 @@ class ProjectControllerTest {
             + "\"projectName\":\"MAS Core\","
             + "\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\","
             + "\"gitlabWebhookToken\":\"project-token\","
-            + "\"repositoryWebhookSecret\":\"test-inbound-only\","
             + "\"ownerUserId\":2,"
             + "\"memberUserIds\":[2],"
             + "\"aiReviewEnabled\":false,"
@@ -207,7 +222,6 @@ class ProjectControllerTest {
             + "\"projectName\":\"MAS Core\","
             + "\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\","
             + "\"gitlabWebhookToken\":\"project-token\","
-            + "\"repositoryWebhookSecret\":\"test-inbound-only\","
             + "\"ownerUserId\":2,"
             + "\"memberUserIds\":[2],"
             + "\"aiReviewEnabled\":false,"
@@ -230,7 +244,6 @@ class ProjectControllerTest {
             + "\"projectName\":\"MAS Core\","
             + "\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\","
             + "\"gitlabWebhookToken\":\"project-token\","
-            + "\"repositoryWebhookSecret\":\"test-inbound-only\","
             + "\"ownerUserId\":2,"
             + "\"memberUserIds\":[2],"
             + "\"aiReviewEnabled\":false,"
@@ -249,7 +262,6 @@ class ProjectControllerTest {
             + "\"projectName\":\"MAS Core\","
             + "\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\","
             + "\"gitlabWebhookToken\":\"project-token\","
-            + "\"repositoryWebhookSecret\":\"test-inbound-only\","
             + "\"ownerUserId\":2,"
             + "\"memberUserIds\":[2],"
             + "\"aiReviewEnabled\":false,"
@@ -272,7 +284,6 @@ class ProjectControllerTest {
             + "\"projectName\":\"MAS Core\","
             + "\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\","
             + "\"gitlabWebhookToken\":\"project-token\","
-            + "\"repositoryWebhookSecret\":\"test-inbound-only\","
             + "\"ownerUserId\":2,"
             + "\"memberUserIds\":[2],"
             + "\"aiReviewEnabled\":false,"
@@ -297,7 +308,6 @@ class ProjectControllerTest {
             + "\"projectName\":\"MAS Core\","
             + "\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\","
             + "\"gitlabWebhookToken\":\"project-token\","
-            + "\"repositoryWebhookSecret\":\"test-inbound-only\","
             + "\"ownerUserId\":2,"
             + "\"memberUserIds\":[2,3],"
             + "\"aiReviewEnabled\":false,"
@@ -351,7 +361,6 @@ class ProjectControllerTest {
             + "\"projectName\":\"MAS Core\","
             + "\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\","
             + "\"gitlabWebhookToken\":\"project-token\","
-            + "\"repositoryWebhookSecret\":\"test-inbound-only\","
             + "\"ownerUserId\":2,"
             + "\"memberUserIds\":[2,3],"
             + "\"aiReviewEnabled\":false,"
@@ -385,10 +394,9 @@ class ProjectControllerTest {
             .andExpect(jsonPath("$.code").value("AUTH_FORBIDDEN"));
     }
 
-    private String project(String name, String include, String exclude, boolean first) {
+    private String project(String name, String include, String exclude) {
         return "{\"projectName\":\"" + name + "\",\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\","
             + "\"reviewBranches\":\"" + include + "\",\"excludedReviewBranches\":\"" + exclude + "\","
-            + (first ? "\"repositoryWebhookSecret\":\"incoming-only\"," : "")
             + "\"gitlabWebhookToken\":\"project-token\",\"ownerUserId\":2,\"memberUserIds\":[2],"
             + "\"aiReviewEnabled\":false,\"active\":false}";
     }
@@ -399,8 +407,151 @@ class ProjectControllerTest {
     }
 
     @Test
+    void createsFromUrlAndAccessTokenWithoutManualHookConfiguration() throws Exception {
+        create(project("甲", "main", ""), adminToken).andExpect(status().isOk());
+        create(project("乙", "release", ""), memberToken).andExpect(status().isOk());
+        assertEquals(2L, projectProfileMapper.selectCount(null));
+        assertEquals(1, db.queryForObject("SELECT COUNT(webhook_hash) FROM gitlab_repository", Integer.class));
+        String secret = configuredSecret();
+        assertTrue(secret.matches("[a-zA-Z0-9_-]{43}"));
+        assertEquals(2, repositories.authenticate(1001L, URL, secret).size());
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, "project-token"));
+        verifyNoMoreInteractions(webhooks);
+    }
+
+    private String configuredSecret() {
+        ArgumentCaptor<String> secret = ArgumentCaptor.forClass(String.class);
+        verify(webhooks).configure(eq(ORIGIN), eq(1001L), eq("project-token"), secret.capture());
+        return secret.getValue();
+    }
+
+    @Test
+    void legacyHookSurvivesTokenChangesSharingAndOriginalOwnerLeaving() throws Exception {
+        create(project("甲", "main", ""), adminToken).andExpect(status().isOk());
+        String old = configuredSecret();
+        db.update("UPDATE gitlab_repository SET legacy_webhook_hash=webhook_hash, webhook_hash=NULL");
+        Long id = loadSingleProjectId();
+        when(gitLabProjectResolver.resolveProject(URL, "updated")).thenReturn(buildProjectPayload(1001L, URL));
+        mockMvc.perform(put("/api/projects/" + id).header("Authorization", adminToken)
+            .contentType(MediaType.APPLICATION_JSON).content(project("甲", "main", "").replace("project-token", "updated")))
+            .andExpect(status().isOk());
+        mockMvc.perform(post("/api/projects/" + id + "/refresh").header("Authorization", adminToken))
+            .andExpect(status().isOk());
+        assertEquals(1, repositories.authenticate(1001L, URL, old).size());
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, "updated"));
+        create(project("乙", "main", ""), memberToken).andExpect(jsonPath("$.code").value("PROJECT_BRANCH_CONFLICT"));
+        verifyNoMoreInteractions(webhooks);
+
+        when(gitLabProjectResolver.resolveProject(URL, "second")).thenReturn(buildProjectPayload(1001L, URL));
+        create(project("乙", "release", "").replace("project-token", "second"), memberToken).andExpect(status().isOk());
+        assertEquals(2, repositories.authenticate(1001L, URL, old).size());
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, "second"));
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, null, old));
+        assertEquals("second", db.queryForObject("SELECT gitlab_webhook_token FROM project_profile "
+            + "WHERE review_branches='release'", String.class));
+        create(project("丙", "dev", ""), memberToken).andExpect(status().isOk());
+        assertEquals(3, repositories.authenticate(1001L, URL, old).size());
+        mockMvc.perform(delete("/api/projects/" + id).header("Authorization", adminToken)).andExpect(status().isOk());
+        assertEquals(2, repositories.authenticate(1001L, URL, old).size());
+        assertNull(db.queryForObject("SELECT webhook_hash FROM gitlab_repository", String.class));
+        verifyNoMoreInteractions(webhooks);
+    }
+
+    @Test
+    void failedFirstHookSetupRollsBackNewProjectAndCanBeRetried() throws Exception {
+        doThrow(new DomainException("GITLAB_WEBHOOK_FORBIDDEN", "forbidden")).doNothing()
+            .when(webhooks).configure(anyString(), anyLong(), anyString(), anyString());
+        create(project("甲", "main", ""), adminToken).andExpect(jsonPath("$.code").value("GITLAB_WEBHOOK_FORBIDDEN"));
+        assertEquals(0L, projectProfileMapper.selectCount(null));
+        assertNull(db.queryForObject("SELECT webhook_hash FROM gitlab_repository", String.class));
+        create(project("甲", "main", ""), adminToken).andExpect(status().isOk());
+        assertEquals(1L, projectProfileMapper.selectCount(null));
+        verify(webhooks, times(2)).configure(eq(ORIGIN), eq(1001L), eq("project-token"), anyString());
+    }
+
+    @Test
+    void missingLegacyRowUsesOnlyTheOriginalProjectsTokenBeforeSharing() throws Exception {
+        create(project("甲", "main", ""), adminToken).andExpect(status().isOk());
+        configuredSecret();
+        db.update("DELETE FROM gitlab_repository");
+        when(gitLabProjectResolver.resolveProject(URL, "developer")).thenReturn(buildProjectPayload(1001L, URL));
+        create(project("乙", "release", "").replace("project-token", "developer"), memberToken)
+            .andExpect(status().isOk());
+        assertEquals(2, repositories.authenticate(1001L, URL, "project-token").size());
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, "developer"));
+        assertEquals(1, db.queryForObject("SELECT COUNT(legacy_webhook_hash) FROM gitlab_repository", Integer.class));
+        verifyNoMoreInteractions(webhooks);
+    }
+
+    @Test
+    void cannotGuessAMissingSharedKeyFromAnyProjectOrFromTheApplicant() throws Exception {
+        create(project("甲", "main", ""), adminToken).andExpect(status().isOk());
+        configuredSecret();
+        create(project("乙", "release", ""), memberToken).andExpect(status().isOk());
+        db.update("UPDATE gitlab_repository SET webhook_hash=NULL,legacy_webhook_hash=NULL");
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, "project-token"));
+        create(project("丙", "dev", ""), memberToken).andExpect(jsonPath("$.code").value("GITLAB_WEBHOOK_KEY_MISSING"));
+        assertEquals(2L, projectProfileMapper.selectCount(null));
+        assertNull(db.queryForObject("SELECT legacy_webhook_hash FROM gitlab_repository", String.class));
+        verifyNoMoreInteractions(webhooks);
+    }
+
+    @Test
+    void uncertainFirstRegistrationDoesNotLeaveAnActiveKeyAndCanRetry() throws Exception {
+        doThrow(new DomainException("GITLAB_WEBHOOK_UNCONFIRMED", "uncertain")).doNothing()
+            .when(webhooks).configure(anyString(), anyLong(), anyString(), anyString());
+        String first = project("甲", "main", "");
+        create(first, memberToken).andExpect(jsonPath("$.code").value("GITLAB_WEBHOOK_UNCONFIRMED"));
+        assertEquals(0L, projectProfileMapper.selectCount(null));
+        assertNull(db.queryForObject("SELECT webhook_hash FROM gitlab_repository", String.class));
+        String unconfirmed = configuredSecret();
+        create(first, memberToken).andExpect(status().isOk());
+        ArgumentCaptor<String> attempts = ArgumentCaptor.forClass(String.class);
+        verify(webhooks, times(2)).configure(eq(ORIGIN), eq(1001L), eq("project-token"), attempts.capture());
+        assertEquals(1, repositories.authenticate(1001L, URL, attempts.getValue()).size());
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, unconfirmed));
+    }
+
+    @Test
+    void sharingOneOf171LegacyProjectsPreservesEveryDigestWithoutHookAccess() throws Exception {
+        // Two GitLab origins, including a numeric ID reused on the other host.
+        List<Object[]> projects = new java.util.ArrayList<>();
+        List<Object[]> keys = new java.util.ArrayList<>();
+        for (int i = 0; i < 171; i++) {
+            String origin = i == 0 ? ORIGIN : "https://other.example.com";
+            long id = i == 0 ? 1001L : 1000L + i;
+            String token = "old-" + i;
+            projects.add(new Object[]{"old-" + i, origin + "/group/mas-core", id, token});
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            keys.add(new Object[]{origin, id, String.format("%064x", new java.math.BigInteger(1, digest))});
+        }
+        db.batchUpdate("INSERT INTO project_profile(project_key,project_name,source_platform,gitlab_project_url,"
+            + "gitlab_project_id,gitlab_webhook_token,review_branches,created_at,updated_at) "
+            + "VALUES(?,'legacy','gitlab',?,?,?,'main',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", projects);
+        db.batchUpdate("INSERT INTO gitlab_repository(origin,gitlab_project_id,legacy_webhook_hash) VALUES(?,?,?)", keys);
+        assertEquals(1, repositories.authenticate(1001L, URL, "old-0").size());
+        String probe = "{\"gitlabProjectUrl\":\"" + URL + "\",\"gitlabWebhookToken\":\"project-token\"}";
+        for (String endpoint : Arrays.asList("test", "branches")) {
+            mockMvc.perform(post("/api/projects/gitlab/" + endpoint).header("Authorization", memberToken)
+                .contentType(MediaType.APPLICATION_JSON).content(probe)).andExpect(status().isOk());
+        }
+        verifyNoMoreInteractions(webhooks);
+        create(project("乙", "release", ""), memberToken).andExpect(status().isOk());
+        assertEquals(2, repositories.authenticate(1001L, URL, "old-0").size());
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, "old-1"));
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, "project-token"));
+        assertEquals(1, repositories.authenticate(1001L, "https://other.example.com/group/mas-core", "old-1").size());
+        assertEquals(171, db.queryForObject("SELECT COUNT(*) FROM gitlab_repository "
+            + "WHERE webhook_hash IS NULL AND legacy_webhook_hash IS NOT NULL", Integer.class));
+        assertEquals(keys.stream().map(key -> key[2]).collect(java.util.stream.Collectors.toList()),
+            db.queryForList("SELECT legacy_webhook_hash FROM gitlab_repository ORDER BY origin,gitlab_project_id", String.class));
+        verifyNoMoreInteractions(webhooks);
+    }
+
+    @Test
     void omittedAiReviewFlagStillRequiresModelBeforeReservingBranch() throws Exception {
-        String disabled = project("甲", "main", "", true);
+        String disabled = project("甲", "main", "");
         create(disabled.replace("\"aiReviewEnabled\":false,", ""), adminToken)
             .andExpect(status().isBadRequest())
             .andExpect(jsonPath("$.code").value("PROJECT_LLM_MODEL_REQUIRED"));
@@ -411,11 +562,11 @@ class ProjectControllerTest {
 
     @Test
     void updateClearsOnlyExplicitlyEmptyProjectFields() throws Exception {
-        String first = project("甲", "main", "dev", true).replace("\"active\":false",
+        String first = project("甲", "main", "dev").replace("\"active\":false",
             "\"promptContent\":\"rules\",\"supportedFileExtensions\":\".java\",\"active\":false");
         create(first, adminToken).andExpect(status().isOk());
         Long id = loadSingleProjectId();
-        String edit = project("乙", "", "dev", false).replace("\"excludedReviewBranches\":\"dev\",", "")
+        String edit = project("乙", "", "dev").replace("\"excludedReviewBranches\":\"dev\",", "")
             .replace("\"active\":false", "\"promptContent\":\"\",\"active\":false");
         mockMvc.perform(put("/api/projects/" + id).header("Authorization", adminToken)
             .contentType(MediaType.APPLICATION_JSON).content(edit)).andExpect(status().isOk());
@@ -428,26 +579,28 @@ class ProjectControllerTest {
 
     @Test
     void shouldReserveInactiveBranchesAndKeepSecretsWriteOnly() throws Exception {
-        String first = project("订单系统-国内版", "", "", true);
+        String first = project("订单系统-国内版", "", "");
         create(first, adminToken).andExpect(status().isOk())
             .andExpect(jsonPath("$.data.gitlabWebhookToken").doesNotExist())
             .andExpect(jsonPath("$.data.repositoryWebhookSecret").doesNotExist())
             .andExpect(jsonPath("$.data.wecomWebhookUrl").doesNotExist());
         Long id = loadSingleProjectId();
-        String second = project("乙", "release", "", false);
+        String second = project("乙", "release", "");
         create(second, memberToken).andExpect(status().isBadRequest())
             .andExpect(jsonPath("$.code").value("PROJECT_BRANCH_CONFLICT"))
             .andExpect(jsonPath("$.message").value("分支 release 已被项目「订单系统-国内版」（Owner：owner）占用，请联系项目负责人处理。"));
-        String edit = project("甲", "", "release；beta", false).replace("project-token", "");
+        String edit = project("甲", "", "release；beta").replace("project-token", "");
         mockMvc.perform(put("/api/projects/" + id).header("Authorization", memberToken)
             .contentType(MediaType.APPLICATION_JSON).content(edit)).andExpect(status().isForbidden());
         mockMvc.perform(put("/api/projects/" + id).header("Authorization", adminToken)
             .contentType(MediaType.APPLICATION_JSON).content(edit)).andExpect(status().isOk())
             .andExpect(jsonPath("$.data.excludedReviewBranches").value("release,beta"));
         assertEquals("project-token", projectProfileMapper.selectById(id).getGitlabWebhookToken());
-        create(project("乙", "release", "", true), memberToken).andExpect(status().isForbidden());
-        create(second, memberToken).andExpect(status().isOk());
-        create(project("丙", "Release，release", "", false), adminToken).andExpect(status().isBadRequest())
+        // Old browser tabs cannot replace an established repository secret.
+        String stale = second.replace("{", "{\"repositoryWebhookSecret\":\"attempted-override\",");
+        create(stale, memberToken).andExpect(status().isOk());
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, "attempted-override"));
+        create(project("丙", "Release，release", ""), adminToken).andExpect(status().isBadRequest())
             .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("「甲」")))
             .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("「乙」")));
         mockMvc.perform(put("/api/projects/" + id).header("Authorization", adminToken)
@@ -461,21 +614,23 @@ class ProjectControllerTest {
 
     @Test
     void shouldRejectSharedTokenWildcardsAndUnverifiedRepo() throws Exception {
-        String first = project("甲", "main", "", true);
-        create(first.replace("incoming-only", "project-token"), adminToken)
-            .andExpect(jsonPath("$.code").value("WEBHOOK_SECRET_REUSED"));
+        String first = project("甲", "main", "");
         create(first.replace("main", "feature/*"), adminToken)
             .andExpect(jsonPath("$.code").value("INVALID_BRANCH"));
         create(first, adminToken).andExpect(status().isOk());
+        String secret = configuredSecret();
+        when(gitLabProjectResolver.resolveProject(URL, secret)).thenReturn(buildProjectPayload(1001L, URL));
+        create(project("乙", "release", "").replace("project-token", secret), adminToken)
+            .andExpect(jsonPath("$.code").value("WEBHOOK_SECRET_REUSED"));
         create(first.replace("project-token", "invalid"), memberToken)
             .andExpect(jsonPath("$.code").value("GITLAB_ORIGIN_INVALID"));
-        create(project("乙", "Main", "", false), memberToken).andExpect(status().isOk());
-        create(project("丙", "", "", false), memberToken).andExpect(jsonPath("$.code").value("PROJECT_BRANCH_CONFLICT"));
+        create(project("乙", "Main", ""), memberToken).andExpect(status().isOk());
+        create(project("丙", "", ""), memberToken).andExpect(jsonPath("$.code").value("PROJECT_BRANCH_CONFLICT"));
     }
 
     @Test
     void shouldProtectStoredCredentialsAndRejectRebindingHistory() throws Exception {
-        create(project("甲", "main", "", true), adminToken).andExpect(status().isOk());
+        create(project("甲", "main", ""), adminToken).andExpect(status().isOk());
         Long id = loadSingleProjectId();
         String saved = "{\"projectId\":" + id + ",\"gitlabProjectUrl\":\"http://gitlab.example.com/group/mas-core\"}";
         mockMvc.perform(post("/api/projects/gitlab/branches").header("Authorization", adminToken)
@@ -489,55 +644,60 @@ class ProjectControllerTest {
             + "idempotent_key,status,created_at,updated_at) VALUES ('gitlab','push',?,'old','push',"
             + "'old-identity','PROCESSED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", id);
         mockMvc.perform(put("/api/projects/" + id).header("Authorization", adminToken)
-            .contentType(MediaType.APPLICATION_JSON).content(project("甲", "", "", true)
+            .contentType(MediaType.APPLICATION_JSON).content(project("甲", "", "")
                 .replace("mas-core", "mas-core-updated")))
             .andExpect(jsonPath("$.code").value("PROJECT_REPOSITORY_CHANGED"));
         assertEquals(1001L, projectProfileMapper.selectById(id).getGitlabProjectId());
         db.update("UPDATE project_profile SET owner_user_id=NULL WHERE id=?", id);
-        create(project("乙", "main", "", false), memberToken)
+        create(project("乙", "main", ""), memberToken)
             .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("联系管理员")));
     }
 
     @Test
     void lastDeleteRevokesSecretAndCleansReferences() throws Exception {
-        create(project("A", "main", "", true), adminToken).andExpect(status().isOk());
+        create(project("A", "main", ""), adminToken).andExpect(status().isOk());
         Long id = loadSingleProjectId();
         db.update("INSERT INTO llm_model_project_rel (llm_model_id,project_id,created_at) VALUES (7,?,CURRENT_TIMESTAMP)", id);
         mockMvc.perform(delete("/api/projects/" + id).header("Authorization", adminToken)).andExpect(status().isOk());
-        create(project("B", "main", "", false), memberToken).andExpect(jsonPath("$.code").value("WEBHOOK_SECRET_REQUIRED"));
-        create(project("B", "main", "", true).replace("incoming-only", "replacement"), memberToken).andExpect(status().isOk());
+        assertNull(db.queryForObject("SELECT webhook_hash FROM gitlab_repository", String.class));
+        String old = configuredSecret();
+        create(project("B", "main", ""), memberToken).andExpect(status().isOk());
+        assertThrows(DomainException.class, () -> repositories.authenticate(1001L, URL, old));
+        verify(webhooks, times(2)).configure(eq(ORIGIN), eq(1001L), eq("project-token"), anyString());
         assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM sys_user_project_rel WHERE project_id=?", Integer.class,id));
         assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM llm_model_project_rel WHERE project_id=?", Integer.class,id));
     }
 
     @Test
     void moveLastProjectRequiresFreshSecretAndKeepsOtherRepositoriesIntact() throws Exception {
-        create(project("A", "main", "", true), adminToken).andExpect(status().isOk());
+        create(project("A", "main", ""), adminToken).andExpect(status().isOk());
         Long id = loadSingleProjectId();
         String owner = "Bearer " + authTokenService.createToken(createUser(2L, "owner", "USER"));
-        String target = project("A", "main", "", true).replace("mas-core", "mas-core-updated");
+        String target = project("A", "main", "").replace("mas-core", "mas-core-updated");
         mockMvc.perform(put("/api/projects/" + id).header("Authorization", owner)
-            .contentType(MediaType.APPLICATION_JSON).content(target.replace("incoming-only", "new-inbound")))
+            .contentType(MediaType.APPLICATION_JSON).content(target))
             .andExpect(status().isOk());
-        create(project("B", "main", "", false), adminToken).andExpect(jsonPath("$.code").value("WEBHOOK_SECRET_REQUIRED"));
-        create(project("B", "release", "", false).replace("mas-core", "mas-core-updated"), adminToken)
+        assertNull(db.queryForObject("SELECT webhook_hash FROM gitlab_repository WHERE gitlab_project_id=1001", String.class));
+        create(project("B", "main", ""), adminToken).andExpect(status().isOk());
+        create(project("B", "release", "").replace("mas-core", "mas-core-updated"), adminToken)
             .andExpect(status().isOk());
         mockMvc.perform(put("/api/projects/" + id).header("Authorization", owner)
-            .contentType(MediaType.APPLICATION_JSON).content(target)).andExpect(status().isForbidden());
+            .contentType(MediaType.APPLICATION_JSON).content(target)).andExpect(status().isOk());
+        verify(webhooks).configure(eq(ORIGIN), eq(1002L), eq("project-token"), anyString());
         mockMvc.perform(delete("/api/projects/" + id).header("Authorization", adminToken)).andExpect(status().isOk());
-        create(project("C", "main", "", false).replace("mas-core", "mas-core-updated"), adminToken)
+        create(project("C", "main", "").replace("mas-core", "mas-core-updated"), adminToken)
             .andExpect(status().isOk());
     }
 
     @Test
     void protectModelMaintainerAndHandleLegacyMissingIdentity() throws Exception {
-        create(project("A", "main", "", true), adminToken).andExpect(status().isOk());
+        create(project("A", "main", ""), adminToken).andExpect(status().isOk());
         Long id = loadSingleProjectId();
         db.update("UPDATE project_profile SET gitlab_project_id=NULL WHERE id=?", id);
         mockMvc.perform(post("/api/projects/" + id + "/refresh").header("Authorization", adminToken))
             .andExpect(jsonPath("$.code").value("PROJECT_GITLAB_ID_REQUIRED"));
         mockMvc.perform(put("/api/projects/" + id).header("Authorization", adminToken)
-            .contentType(MediaType.APPLICATION_JSON).content(project("A", "main", "", true)))
+            .contentType(MediaType.APPLICATION_JSON).content(project("A", "main", "")))
             .andExpect(status().isOk());
         db.update("INSERT INTO llm_model_config(config_name,provider_code,provider_name,provider_type,"
             + "base_url,model_name,maintainer_project_id,created_at,updated_at) "
@@ -549,7 +709,7 @@ class ProjectControllerTest {
 
     @Test
     void remoteReadsMustRunOutsideTransactionAndFailClosedAfterEdit() throws Exception {
-        create(project("A", "main", "", true), adminToken).andExpect(status().isOk());
+        create(project("A", "main", ""), adminToken).andExpect(status().isOk());
         Long id = loadSingleProjectId();
         String url = "http://gitlab.example.com/group/mas-core";
         when(gitLabProjectResolver.resolveProject(url, "project-token")).thenAnswer(call -> {
@@ -568,10 +728,10 @@ class ProjectControllerTest {
 
     @Test
     void concurrentOppositeMovesPreserveCaseSensitiveOwners() throws Exception {
-        String first = project("A", "main", "", false);
-        String second = project("B", "Main", "", false).replace("mas-core", "mas-core-updated");
-        create(project("X", "other", "", true), adminToken).andExpect(status().isOk());
-        create(project("Y", "other", "", true).replace("mas-core", "mas-core-updated"), adminToken)
+        String first = project("A", "main", "");
+        String second = project("B", "Main", "").replace("mas-core", "mas-core-updated");
+        create(project("X", "other", ""), adminToken).andExpect(status().isOk());
+        create(project("Y", "other", "").replace("mas-core", "mas-core-updated"), adminToken)
             .andExpect(status().isOk());
         create(first, adminToken).andExpect(status().isOk());
         create(second, adminToken).andExpect(status().isOk());
@@ -615,7 +775,7 @@ class ProjectControllerTest {
                     responses.add(pool.submit(() -> {
                         repositories.prepare(origin, 1001L);
                         ready.countDown();
-                        return create(project("A", "main", "", true), adminToken).andReturn().getResponse().getStatus();
+                        return create(project("A", "main", ""), adminToken).andReturn().getResponse().getStatus();
                     }));
                 }
                 try {
@@ -641,7 +801,7 @@ class ProjectControllerTest {
         CyclicBarrier start = new CyclicBarrier(4);
         Callable<Integer> submit = () -> {
             start.await(5, TimeUnit.SECONDS);
-            return create(project("甲", "main", "", true), adminToken).andReturn().getResponse().getStatus();
+            return create(project("甲", "main", ""), adminToken).andReturn().getResponse().getStatus();
         };
         try {
             Future<Integer> one = pool.submit(submit);
@@ -654,6 +814,8 @@ class ProjectControllerTest {
             assertEquals(Arrays.asList(200, 400, 400, 400), results);
             assertEquals(1L, projectProfileMapper.selectCount(null));
             assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM gitlab_repository", Integer.class));
+            configuredSecret();
+            verifyNoMoreInteractions(webhooks);
         } finally {
             pool.shutdownNow();
         }

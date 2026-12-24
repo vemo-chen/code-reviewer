@@ -6,11 +6,14 @@ import com.vemo.codereview.common.config.GitLabProperties;
 import com.vemo.codereview.dashboard.entity.ProjectProfileEntity;
 import com.vemo.codereview.dashboard.mapper.ProjectProfileMapper;
 import com.vemo.codereview.user.entity.UserEntity;
+import com.vemo.codereview.platform.gitlab.client.GitLabWebhookClient;
 import com.vemo.codereview.platform.gitlab.model.GitLabProjectPayload;
 import com.vemo.codereview.user.mapper.UserMapper;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.function.Supplier;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -28,7 +31,9 @@ import org.springframework.util.StringUtils;
 @Service
 @RequiredArgsConstructor
 public class GitLabRepositoryService {
+    private static final SecureRandom RANDOM = new SecureRandom();
     private final GitLabProperties properties;
+    private final GitLabWebhookClient webhooks;
     private final JdbcTemplate db;
     private final ProjectProfileMapper projects;
     private final ProjectBranchReviewPolicy policy;
@@ -124,18 +129,25 @@ public class GitLabRepositoryService {
         }
         WebhookKeys keys = readKeys(origin, project.getGitlabProjectId(), true);
         if (keys.current == null && keys.legacy == null) {
-            // A legacy writer may have created this single project during the rolling upgrade.
-            db.update("UPDATE gitlab_repository SET legacy_webhook_hash = ? WHERE origin = ? "
-                + "AND gitlab_project_id = ? AND legacy_webhook_hash IS NULL",
-                digest(project.getGitlabWebhookToken()), origin, project.getGitlabProjectId());
+            // Pin a pre-migration single project's original token before an edit can replace it.
+            preserveLegacyKey(origin, project.getGitlabProjectId(), matching(project.getGitlabProjectId(), origin));
         }
     }
 
-    public void validate(ProjectProfileEntity project, String secret, boolean admin) {
+    private boolean preserveLegacyKey(String origin, Long id, List<ProjectProfileEntity> existing) {
+        if (existing.size() != 1) return false;
+        String legacy = digest(existing.get(0).getGitlabWebhookToken());
+        if (legacy == null) return false;
+        return db.update("UPDATE gitlab_repository SET legacy_webhook_hash=? WHERE origin=? AND gitlab_project_id=? "
+            + "AND webhook_hash IS NULL AND legacy_webhook_hash IS NULL", legacy, origin, id) == 1;
+    }
+
+    /** Returns true only for the first project, while holding the repository lock. */
+    public boolean validate(ProjectProfileEntity project) {
         String origin = origin(project);
         Long id = project.getGitlabProjectId();
         properties.requireTrustedOrigin(origin);
-        String hash = readKeys(origin, id, true).current;
+        WebhookKeys keys = readKeys(origin, id, true);
         List<ProjectProfileEntity> siblings = matching(id, origin);
         boolean existing = siblings.removeIf(p -> p.getId().equals(project.getId()));
         List<String> errors = new ArrayList<>();
@@ -149,36 +161,26 @@ public class GitLabRepositoryService {
             throw new DomainException("PROJECT_BRANCH_CONFLICT", String.join("\n", errors));
         }
 
-        if (siblings.isEmpty() && !existing) {
-            // Even an orphan left by a previous version cannot grant a new project its secret.
-            hash = null;
+        if (keys.current != null && keys.current.equals(digest(project.getGitlabWebhookToken()))) {
+            throw new DomainException("WEBHOOK_SECRET_REUSED", "请使用独立的 GitLab Access Token。");
         }
-        if (StringUtils.hasText(secret)) {
-            if (!admin && (existing || !siblings.isEmpty())) {
-                throw new DomainException("AUTH_FORBIDDEN", "已有仓库的 Webhook 密钥只能由管理员在项目编辑页更换。");
-            }
-            if (!siblings.isEmpty() && !existing) {
-                throw new DomainException("WEBHOOK_ALREADY_CONFIGURED", "同仓已有项目，请留空仓库密钥，由管理员在原项目配置。");
-            }
-            if (!secret.trim().matches("[!-~]{1,255}")) {
-                throw new DomainException("WEBHOOK_SECRET_INVALID", "Webhook 密钥应为不含空格的可见 ASCII 字符，最多 255 位。");
-            }
-            hash = digest(secret.trim());
-            db.update("UPDATE gitlab_repository SET webhook_hash = ?, legacy_webhook_hash = NULL WHERE origin = ? AND gitlab_project_id = ?",
-                hash, origin, id);
+        if (existing) return false;
+        if (siblings.isEmpty()) return true;
+        if (keys.current == null && keys.legacy == null && !preserveLegacyKey(origin, id, siblings)) {
+            throw new DomainException("GITLAB_WEBHOOK_KEY_MISSING", "已有项目缺少可复用的仓库回调配置，请联系管理员核查。");
         }
-        if (hash == null && !existing) {
-            throw new DomainException("WEBHOOK_SECRET_REQUIRED", siblings.isEmpty()
-                ? "首次接入请设置独立的仓库 Webhook 密钥。" : "请联系管理员为原项目配置独立的仓库 Webhook 密钥。");
-        }
-        if (hash != null) {
-            siblings.add(project);
-            for (ProjectProfileEntity item : siblings) {
-                if (hash.equals(digest(item.getGitlabWebhookToken()))) {
-                    throw new DomainException("WEBHOOK_SECRET_REUSED", "仓库 Webhook 密钥与 API 凭据必须不同。");
-                }
-            }
-        }
+        return false;
+    }
+
+    void configureFirstWebhook(ProjectProfileEntity project) {
+        String origin = origin(project);
+        Long id = project.getGitlabProjectId();
+        byte[] random = new byte[32];
+        RANDOM.nextBytes(random);
+        String secret = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+        db.update("UPDATE gitlab_repository SET webhook_hash=?, legacy_webhook_hash=NULL "
+            + "WHERE origin=? AND gitlab_project_id=?", digest(secret), origin, id);
+        webhooks.configure(origin, id, project.getGitlabWebhookToken(), secret);
     }
 
     public void requireNoHistory(Long projectId) {
@@ -226,14 +228,17 @@ public class GitLabRepositoryService {
 
     private List<ProjectProfileEntity> verify(List<ProjectProfileEntity> candidates, WebhookKeys keys,
                                                String token, boolean legacyPayload) {
-        if (candidates.isEmpty() || (legacyPayload && keys.current != null)) throw invalidToken();
-        String hash = keys.current;
-        if (hash == null && candidates.size() == 1) {
-            hash = keys.legacy != null ? keys.legacy : digest(candidates.get(0).getGitlabWebhookToken());
-        }
         String supplied = digest(token);
-        if (hash == null || supplied == null || !MessageDigest.isEqual(
-                hash.getBytes(StandardCharsets.UTF_8), supplied.getBytes(StandardCharsets.UTF_8))) {
+        if (candidates.isEmpty() || supplied == null || (legacyPayload && keys.current != null)) {
+            throw invalidToken();
+        }
+        // Both stored digests belong to the repository. Never infer a shared key from a member's API token.
+        String expected = keys.current != null ? keys.current : keys.legacy;
+        if (expected == null && candidates.size() == 1) {
+            expected = digest(candidates.get(0).getGitlabWebhookToken());
+        }
+        if (expected == null || !MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+            supplied.getBytes(StandardCharsets.UTF_8))) {
             throw invalidToken();
         }
         return candidates;

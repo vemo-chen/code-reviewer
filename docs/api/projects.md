@@ -18,8 +18,9 @@
 - `projectName`：系统内自定义项目名称，必填
 - `sourcePlatform`：来源平台，当前默认 `gitlab`，可不传
 - `gitlabProjectUrl`：真实 GitLab 项目 URL，必填
-- `gitlabWebhookToken` 沿用原字段名，表示项目出站 API 凭据。创建时必填，编辑留空保留原值，更改 URL 时必须重新填写。
-- `repositoryWebhookSecret` 表示独立的仓库入站密钥。首次接入时设置，同仓新增项目留空。只有管理员可以在已有项目编辑页更换，留空不变。
+- `gitlabWebhookToken` 沿用原字段名，填写 GitLab Personal Access Token。创建时必填，编辑留空保留原值，更改 URL 时必须重新填写。
+- 客户端不传 `repositoryWebhookSecret`。同仓新增项目复用原有回调和密钥，无需管理 Webhook 的权限。若已有仓库无法确定原密钥，返回 `GITLAB_WEBHOOK_KEY_MISSING`，请联系管理员核查。
+- 仅首次接入新仓库时自动配置 Webhook 并生成独立密钥，保存可能返回 `GITLAB_WEBHOOK_FORBIDDEN`（回调权限不足）、`GITLAB_WEBHOOK_URL_INVALID`（平台回调地址未配置或无效）、`GITLAB_WEBHOOK_CONFLICT`（重复回调）、`GITLAB_WEBHOOK_FAILED`（远端配置失败）或 `GITLAB_WEBHOOK_UNCONFIRMED`（未收到有效确认，请重试保存）。测试连接和刷新分支不改动 GitLab。
 - `reviewBranches`、`excludedReviewBranches` 为精确分支列表。编辑省略时保留，空字符串清空。包含为空即全部，排除优先。冲突返回 HTTP 400 和 `PROJECT_BRANCH_CONFLICT`，`message` 按项目分行，可直接作为纯文本显示。
 - 项目配置中的分支列表字符串以中英文逗号、分号或空白分隔。单个分支名无法包含这些字符或通配符，页面会禁选此类远端分支并拦截手动输入。手动批次的 `reviewBranches` 省略、传 `null` 或 `[]` 时使用项目允许的全部分支。非空数组中任一项为 `null`、空字符串、含空白或分隔符、含通配符或超出范围时，整批返回 `CUSTOM_REVIEW_BRANCH_SCOPE_INVALID`。
 - `ownerUserId` 与 `memberUserIds` 指定负责人和成员，非管理员创建时默认为本人负责。
@@ -75,7 +76,6 @@
 {
   "projectName": "MAS Core",
   "gitlabWebhookToken": "<project-api-token>",
-  "repositoryWebhookSecret": "<independent-repository-secret>",
   "reviewBranches": "main,release",
   "llmModelId": 3,
   "gitlabProjectUrl": "http://gitlab.example.com/group/mas-core",

@@ -21,7 +21,8 @@ test("a fresh project form never inherits another project's credentials, owner o
   assert.deepEqual(edit.excludedReviewBranches, ["dev"]);
   assert.equal(edit.aiReviewEnabled, false);
   assert.equal(edit.active, false);
-  for (const key of ["gitlabWebhookToken", "repositoryWebhookSecret", "wecomWebhookUrl"]) {
+  assert.equal("repositoryWebhookSecret" in edit, false);
+  for (const key of ["gitlabWebhookToken", "wecomWebhookUrl"]) {
     assert.equal(edit[key], "");
   }
   Object.assign(edit, projectFormValues());

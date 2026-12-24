@@ -34,6 +34,16 @@ public class GitLabProperties {
         }
     }
 
+    private String webhookUrl;
+
+    public String getWebhookUrl() {
+        return webhookUrl;
+    }
+
+    public void setWebhookUrl(String webhookUrl) {
+        this.webhookUrl = webhookUrl;
+    }
+
     private int connectTimeoutMs = 5000;
     private int readTimeoutMs = 15000;
 

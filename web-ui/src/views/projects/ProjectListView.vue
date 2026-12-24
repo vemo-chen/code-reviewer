@@ -189,9 +189,9 @@
         <el-form ref="projectFormRef" :model="projectForm" :rules="projectRules" :disabled="projectReadOnly || drawerLoading || saving" label-position="top" class="project-form">
           <el-form-item :label="texts.projectName" prop="projectName"><el-input v-model="projectForm.projectName" :placeholder="texts.projectNamePlaceholder" /></el-form-item>
           <el-form-item label="GitLab URL" prop="gitlabProjectUrl"><el-input v-model="projectForm.gitlabProjectUrl" :placeholder="texts.gitlabRealUrlPlaceholder" /></el-form-item>
-          <el-form-item v-if="!projectReadOnly" label="GitLab API 凭据" prop="gitlabWebhookToken">
+          <el-form-item v-if="!projectReadOnly" label="GitLab Access Token" prop="gitlabWebhookToken" :rules="projectForm.id ? [] : [{ required: true, message: texts.warningGitlabToken, trigger: 'blur' }]">
             <div class="token-input-row">
-              <el-input v-model="projectForm.gitlabWebhookToken" type="password" autocomplete="new-password" :placeholder="projectForm.id ? '留空沿用原凭据，修改地址请重新输入' : '仅供本项目访问 GitLab API'" clearable />
+              <el-input v-model="projectForm.gitlabWebhookToken" type="password" autocomplete="new-password" :placeholder="projectForm.id ? '留空沿用原 Access Token，修改地址请重新输入' : '请填写 GitLab 个人设置中创建的 Personal Access Token'" clearable />
               <el-tooltip :content="texts.testConnection" placement="top">
                 <el-button v-if="!projectReadOnly" class="token-test-button" aria-label="测试连接" plain :loading="gitlabTesting" @click="handleTestGitLab">
                   <svg class="token-test-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -207,11 +207,6 @@
                 </el-button>
               </el-tooltip>
             </div>
-          </el-form-item>
-          <el-form-item v-if="showRepositorySecret" label="仓库 Webhook 密钥">
-            <el-input v-model="projectForm.repositoryWebhookSecret" type="password" autocomplete="new-password"
-              :placeholder="projectForm.id && !changingRepository ? '留空不更换' : '首次接入填写，同仓已有项目请留空'" clearable />
-            <p class="member-hint">同仓共用一个 Webhook，密钥须与 API 凭据不同。仅管理员可更换已有密钥。</p>
           </el-form-item>
           <div v-if="branchError || saveError" ref="errorPanel" role="alert" tabindex="-1" class="project-error">{{ branchError || saveError }}</div>
           <el-form-item v-for="{ field, other, placeholder } in branchFields" :key="field" :label="texts[field]" :prop="field">
@@ -507,7 +502,7 @@ const texts = {
   switchSection: "\u529f\u80fd\u5f00\u5173", aiReviewDesc: "\u63a7\u5236\u9879\u76ee\u662f\u5426\u81ea\u52a8\u89e6\u53d1 AI \u4ee3\u7801\u5ba1\u67e5\u3002", reviewContextDesc: "\u5f00\u542f\u540e\u4f1a\u81ea\u52a8\u62c9\u53d6\u5b8c\u6574\u6587\u4ef6\u5e76\u6269\u5c55\u5230\u51fd\u6570\u6216\u7c7b\u7ea7\u4e0a\u4e0b\u6587\uff0c\u5ba1\u67e5\u66f4\u51c6\u786e\uff0c\u4f46\u4f1a\u589e\u52a0 token \u6d88\u8017\u548c\u8d39\u7528\u3002", reviewModel: "\u5ba1\u67e5\u6a21\u578b", reviewModelPlaceholder: "\u8bf7\u9009\u62e9\u9879\u76ee\u4f7f\u7528\u7684\u5927\u6a21\u578b",
   gitlabNoteDesc: "\u5c06\u5ba1\u67e5\u7ed3\u679c\u81ea\u52a8\u56de\u5199\u5230 GitLab \u5907\u6ce8\u4e2d\u3002", wecomNotifyDesc: "\u6839\u636e\u9879\u76ee\u914d\u7f6e\u5411\u4f01\u4e1a\u5fae\u4fe1\u63a8\u9001\u5ba1\u67e5\u7ed3\u679c\u3002", wecomWebhook: "\u4f01\u5fae Webhook", wecomWebhookPlaceholder: "\u8bf7\u8f93\u5165\u4f01\u4e1a\u5fae\u4fe1 Webhook",
   activeDesc: "\u5173\u95ed\u540e\u9879\u76ee\u5c06\u4e0d\u518d\u53c2\u4e0e\u81ea\u52a8\u5ba1\u67e5\u6d41\u7a0b\u3002", projectPrompt: "\u9879\u76ee Prompt", projectPromptPlaceholder: "\u586b\u5199\u9879\u76ee\u7ea7\u8865\u5145\u89c4\u8303\uff0c\u4e3a\u7a7a\u65f6\u53ea\u4f7f\u7528\u516c\u5171\u89c4\u5219",
-  cancel: "\u53d6\u6d88", save: "\u4fdd\u5b58", validateProjectName: "\u8bf7\u8f93\u5165\u9879\u76ee\u540d\u79f0", validateGitlabUrl: "\u8bf7\u8f93\u5165 GitLab \u9879\u76ee URL", warningOwner: "\u8bf7\u9009\u62e9\u9879\u76ee Owner", warningGitlabUrl: "\u8bf7\u5148\u586b\u5199 GitLab URL", warningGitlabToken: "请填写 GitLab API 凭据",
+  cancel: "\u53d6\u6d88", save: "\u4fdd\u5b58", validateProjectName: "\u8bf7\u8f93\u5165\u9879\u76ee\u540d\u79f0", validateGitlabUrl: "\u8bf7\u8f93\u5165 GitLab \u9879\u76ee URL", warningOwner: "\u8bf7\u9009\u62e9\u9879\u76ee Owner", warningGitlabUrl: "\u8bf7\u5148\u586b\u5199 GitLab URL", warningGitlabToken: "请填写 GitLab Access Token",
   warningReviewModel: "\u5f00\u542f AI \u5ba1\u67e5\u65f6\u5fc5\u987b\u9009\u62e9\u5ba1\u67e5\u6a21\u578b", warningWecomWebhook: "\u5f00\u542f\u4f01\u5fae\u901a\u77e5\u65f6\u5fc5\u987b\u586b\u5199\u4f01\u5fae Webhook",
   gitlabSuccessPrefix: "GitLab \u8fde\u63a5\u6210\u529f\uff1a", gitlabFail: "\u6d4b\u8bd5 GitLab \u5931\u8d25", loadProjectConfigFail: "\u52a0\u8f7d\u9879\u76ee\u914d\u7f6e\u6570\u636e\u5931\u8d25", loadProjectDetailFail: "\u52a0\u8f7d\u9879\u76ee\u8be6\u60c5\u5931\u8d25",
   createSuccess: "\u9879\u76ee\u521b\u5efa\u6210\u529f", updateSuccess: "\u9879\u76ee\u66f4\u65b0\u6210\u529f", createFail: "\u9879\u76ee\u521b\u5efa\u5931\u8d25", updateFail: "\u9879\u76ee\u66f4\u65b0\u5931\u8d25",
@@ -540,13 +535,6 @@ const saveError = ref("");
 const errorPanel = ref<HTMLElement>();
 const wecomConfigured = ref(false);
 const projectForm = reactive(projectFormValues());
-const originalRepositoryUrl = ref("");
-const changingRepository = computed(() => projectForm.gitlabProjectUrl.trim() !== originalRepositoryUrl.value);
-const showRepositorySecret = computed(() => dialogMode.value === "create"
-  || (dialogMode.value === "edit" && (authStore.isAdmin || changingRepository.value)));
-watch(() => projectForm.gitlabProjectUrl, () => {
-  projectForm.repositoryWebhookSecret = "";
-}, { flush: "sync" });
 watch([() => projectForm.gitlabProjectUrl, () => projectForm.gitlabWebhookToken], () => {
   drawer.current()?.invalidateGitLab();
   branchLoading.value = false;
@@ -726,7 +714,6 @@ const resetProjectForm = () => {
   templateOptions.value = [];
   saveError.value = "";
   wecomConfigured.value = false;
-  originalRepositoryUrl.value = "";
   gitlabBranchOptions.value = [];
   Object.assign(projectForm, projectFormValues());
 };
@@ -762,7 +749,6 @@ const openProjectDialog = async (mode: "create" | "edit" | "view", row?: Project
     const detail = detailResponse?.data.data;
     if (!detail || detail.id !== session.projectId) throw new Error(texts.loadProjectDetailFail);
     const members = memberResponse?.data.data?.users || [];
-    originalRepositoryUrl.value = detail.gitlabProjectId ? (detail.gitlabProjectUrl || "").trim() : "";
     wecomConfigured.value = Boolean(detail.wecomWebhookConfigured);
     Object.assign(projectForm, projectFormValues(detail, members.map((member: ProjectMemberOption) => member.id)));
     if (mode === "edit") await loadGitLabBranchOptions(false);
@@ -819,7 +805,7 @@ const openEditTemplateDialog = async (row: ProjectTemplateItem) => {
 };
 const handleOwnerChange = (value: number | null | undefined) => { if (!value) { projectForm.ownerUserId = null; return; } if (!projectForm.memberUserIds.includes(value)) projectForm.memberUserIds = [...projectForm.memberUserIds, value]; };
 const handleMemberChange = (value: number[]) => { let nextValues = normalizeUserIds(value); if (showCreatorHint.value && currentUserId.value && !nextValues.includes(currentUserId.value)) nextValues = [...nextValues, currentUserId.value]; projectForm.memberUserIds = nextValues; if (projectForm.ownerUserId && !nextValues.includes(projectForm.ownerUserId)) projectForm.ownerUserId = null; ensureCreatorDefaults(); };
-const buildPayload = (): ProjectUpsertPayload => ({ projectName: projectForm.projectName.trim(), sourcePlatform: projectForm.sourcePlatform || "gitlab", gitlabProjectUrl: projectForm.gitlabProjectUrl.trim(), gitlabWebhookToken: normalizeText(projectForm.gitlabWebhookToken), repositoryWebhookSecret: showRepositorySecret.value ? normalizeText(projectForm.repositoryWebhookSecret) : undefined, reviewBranches: serializeBranches(projectForm.reviewBranches), excludedReviewBranches: serializeBranches(projectForm.excludedReviewBranches), ownerUserId: dialogMode.value === "edit" || authStore.isAdmin ? projectForm.ownerUserId ?? null : undefined, templateId: projectForm.templateId ?? null, supportedFileExtensions: projectForm.supportedFileExtensions.trim(), memberUserIds: normalizeUserIds(projectForm.memberUserIds), llmModelId: projectForm.llmModelId ?? null, aiReviewEnabled: projectForm.aiReviewEnabled, reviewContextEnabled: projectForm.reviewContextEnabled, gitlabNoteEnabled: projectForm.gitlabNoteEnabled, wecomNotifyEnabled: projectForm.wecomNotifyEnabled, wecomWebhookUrl: normalizeText(projectForm.wecomWebhookUrl), promptContent: projectForm.promptContent, active: projectForm.active });
+const buildPayload = (): ProjectUpsertPayload => ({ projectName: projectForm.projectName.trim(), sourcePlatform: projectForm.sourcePlatform || "gitlab", gitlabProjectUrl: projectForm.gitlabProjectUrl.trim(), gitlabWebhookToken: normalizeText(projectForm.gitlabWebhookToken), reviewBranches: serializeBranches(projectForm.reviewBranches), excludedReviewBranches: serializeBranches(projectForm.excludedReviewBranches), ownerUserId: dialogMode.value === "edit" || authStore.isAdmin ? projectForm.ownerUserId ?? null : undefined, templateId: projectForm.templateId ?? null, supportedFileExtensions: projectForm.supportedFileExtensions.trim(), memberUserIds: normalizeUserIds(projectForm.memberUserIds), llmModelId: projectForm.llmModelId ?? null, aiReviewEnabled: projectForm.aiReviewEnabled, reviewContextEnabled: projectForm.reviewContextEnabled, gitlabNoteEnabled: projectForm.gitlabNoteEnabled, wecomNotifyEnabled: projectForm.wecomNotifyEnabled, wecomWebhookUrl: normalizeText(projectForm.wecomWebhookUrl), promptContent: projectForm.promptContent, active: projectForm.active });
 const buildTemplatePayload = (): ProjectTemplateUpsertPayload => ({ templateName: templateForm.templateName.trim(), templateDesc: normalizeText(templateForm.templateDesc), fileExtensions: normalizeText(templateForm.fileExtensions), baseReviewPrompt: normalizeText(templateForm.baseReviewPrompt) });
 const buildCustomReviewPayload = (): ProjectCustomReviewBatchPayload => {
   const dateRange = customReviewForm.dateRange;

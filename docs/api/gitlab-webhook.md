@@ -4,7 +4,7 @@
 
 `POST /api/webhooks/gitlab`
 
-请求头 `X-Gitlab-Token` 必须匹配仓库密钥。请求体中的 `project.web_url` 和 `project.id` 用于定位实例与仓库。请为每个仓库只配置一个 Webhook。先只读验密，再在仓库锁内按当前密钥和项目配置复核。无效密钥不会创建仓库行或等待排他锁。旧单项目过渡期见[升级说明](../shared-repository.md)。
+请求头 `X-Gitlab-Token` 必须匹配仓库密钥。请求体中的 `project.web_url` 和 `project.id` 用于定位实例与仓库。新仓库使用服务端生成的独立密钥，已有仓库继续使用原密钥。同仓多项目共用一个回调，必须带有 `project.web_url`。先只读验密，再在仓库锁内按当前密钥和项目配置复核。无效密钥不会创建仓库行或等待排他锁。旧仓库兼容规则见[升级说明](../shared-repository.md)。
 
 ## 2. 支持的事件
 

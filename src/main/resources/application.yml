@@ -37,6 +37,7 @@ code-reviewer:
     review-context:
       max-request-body-bytes: 4194304
   gitlab:
+    webhook-url: ${GITLAB_WEBHOOK_URL:}
     connect-timeout-ms: 5000
     read-timeout-ms: 15000
   sso:

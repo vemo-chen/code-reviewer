@@ -19,7 +19,7 @@ The backend reads infrastructure settings such as database connection values fro
 
 Project-specific credentials are configured in the web console:
 
-- GitLab project URL and token are required when creating a project.
+- Project creation requires the GitLab project URL and a personal access token. Set `GITLAB_WEBHOOK_URL` to the complete callback URL for this environment, ending in `/api/webhooks/gitlab`. Use a test GitLab instance for development. Only the first project in a repository configures a webhook. Adding another project, including to a legacy repository, reuses the existing webhook without calling the hooks API. Testing a connection does not change webhooks.
 - AI review requires selecting a model from the model configuration page.
 - WeCom notification requires a project-level webhook URL when the notification switch is enabled.
 

@@ -368,17 +368,17 @@ public class GitLabApiClient {
         }
     }
 
-    private String resolveApiToken(String token) {
+    static String resolveApiToken(String token) {
         if (!StringUtils.hasText(token)) {
             throw new DomainException("GITLAB_TOKEN_REQUIRED", "GitLab token is required");
         }
         if (!token.trim().matches("[!-~]+") || token.trim().length() > 255) {
-            throw new DomainException("GITLAB_TOKEN_INVALID", "GitLab API 凭据格式无效。");
+            throw new DomainException("GITLAB_TOKEN_INVALID", "GitLab Access Token 格式无效。");
         }
         return token.trim();
     }
 
-    private static OkHttpClient buildClient(GitLabProperties gitLabProperties) {
+    static OkHttpClient buildClient(GitLabProperties gitLabProperties) {
         int connectTimeoutMs = gitLabProperties.getConnectTimeoutMs() <= 0 ? 5000 : gitLabProperties.getConnectTimeoutMs();
         int readTimeoutMs = gitLabProperties.getReadTimeoutMs() <= 0 ? 15000 : gitLabProperties.getReadTimeoutMs();
         return new OkHttpClient.Builder()

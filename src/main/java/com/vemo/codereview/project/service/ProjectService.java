@@ -71,11 +71,9 @@ public class ProjectService {
         entity.setUpdatedAt(now);
         repositories.prepare(GitLabRepositoryService.origin(entity), entity.getGitlabProjectId());
         return repositories.write(() -> {
-            repositories.validate(entity, request.getRepositoryWebhookSecret(), admin);
+            boolean first = repositories.validate(entity);
             projectProfileMapper.insert(entity);
-            syncProjectMembers(entity.getId(), memberUserIds);
-            llmModelService.requireProjectModelUsable(entity.getId(), request.getLlmModelId());
-            return toResponse(entity);
+            return finishSave(entity, memberUserIds, first);
         });
     }
 
@@ -118,7 +116,7 @@ public class ProjectService {
         if (moved) {
             repositories.requireNoHistory(id);
         }
-        repositories.validate(entity, request.getRepositoryWebhookSecret(), currentUserService.isAdmin());
+        boolean first = repositories.validate(entity);
         entity.setOwnerUserId(ownerUserId);
         entity.setUpdatedAt(new Date());
         // MyBatis skips null properties. Explicit clears must be part of the same UPDATE.
@@ -131,10 +129,17 @@ public class ProjectService {
             .set(request.getSupportedFileExtensions() != null && entity.getSupportedFileExtensions() == null,
                 ProjectProfileEntity::getSupportedFileExtensions, null));
         if (moved) repositories.releaseIfUnused(snapshot);
-        syncProjectMembers(id, memberUserIds);
+        return finishSave(entity, memberUserIds, first);
+    }
+
+    private ProjectDetailResponse finishSave(ProjectProfileEntity entity, List<Long> members, boolean first) {
+        syncProjectMembers(entity.getId(), members);
         // The caller may have lost access after the membership change.
-        llmModelService.requireProjectModelUsable(id, request.getLlmModelId());
-        return toResponse(entity);
+        llmModelService.requireProjectModelUsable(entity.getId(), entity.getLlmModelId());
+        ProjectDetailResponse response = toResponse(entity);
+        // Keep the external write last, after all local checks, under the repository lock.
+        if (first) repositories.configureFirstWebhook(entity);
+        return response;
     }
 
     public ProjectDetailResponse getById(Long id) {
@@ -209,7 +214,7 @@ public class ProjectService {
         return repositories.write(() -> {
             ProjectProfileEntity entity = lockManagedProject(snapshot, null);
             entity.setGitlabProjectUrl(target.getWebUrl());
-            repositories.validate(entity, null, false);
+            repositories.validate(entity);
             entity.setUpdatedAt(new Date());
             projectProfileMapper.updateById(entity);
             return toResponse(entity);
@@ -238,7 +243,7 @@ public class ProjectService {
 
     private String savedToken(ProjectProfileEntity project, String url) {
         if (!Objects.equals(project.getGitlabProjectUrl(), url)) {
-            throw new DomainException("GITLAB_TOKEN_REQUIRED", "修改仓库地址时请重新输入 API 凭据。");
+            throw new DomainException("GITLAB_TOKEN_REQUIRED", "修改仓库地址时请重新输入 GitLab Access Token。");
         }
         return project.getGitlabWebhookToken();
     }
@@ -266,7 +271,7 @@ public class ProjectService {
             throw new DomainException("PROJECT_URL_REQUIRED", "GitLab project URL is required");
         }
         if (!StringUtils.hasText(request.getGitlabWebhookToken())) {
-            throw new DomainException("GITLAB_TOKEN_REQUIRED", "GitLab token is required");
+            throw new DomainException("GITLAB_TOKEN_REQUIRED", "请填写 GitLab Access Token");
         }
         if (!Boolean.FALSE.equals(request.getAiReviewEnabled()) && request.getLlmModelId() == null) {
             throw new DomainException("PROJECT_LLM_MODEL_REQUIRED", "AI review enabled project must select a model");

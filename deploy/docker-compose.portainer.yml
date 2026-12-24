@@ -37,6 +37,7 @@ services:
       --spring.config.additional-location=file:/app/config/
     environment:
       LOG_DIR: /app/logs
+      GITLAB_WEBHOOK_URL: ${GITLAB_WEBHOOK_URL:-}
       TZ: Asia/Shanghai
       JAVA_TOOL_OPTIONS: -Duser.timezone=Asia/Shanghai
     volumes:

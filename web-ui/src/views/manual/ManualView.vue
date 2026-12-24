@@ -8,7 +8,7 @@
           面向使用者的操作说明。帮助你快速完成模型配置、项目接入、审查查看和整改闭环。
         </p>
         <div class="manual-hero__actions">
-          <a href="#webhook" class="hero-link">从 GitLab Webhook 开始</a>
+          <a href="#webhook" class="hero-link">获取 GitLab Access Token</a>
           <a href="#reviews" class="hero-link hero-link--secondary">查看审查记录使用方式</a>
           <button type="button" class="hero-link hero-link--ghost" @click="openSystemHome">回到系统首页</button>
         </div>
@@ -65,7 +65,7 @@
               </ul>
               <li>🎭 项目级别的配置</li>
               <ul>
-                <li>支持项目级 Prompt、模型、通知、API 凭据、审查分支等独立配置。</li>
+                <li>支持项目级 Prompt、模型、通知、GitLab Access Token、审查分支等独立配置。</li>
               </ul>
               <li>📅 CR评审功能、整改闭环</li>
               <ul>
@@ -87,7 +87,7 @@
               <li>🤵 项目成员负责查看审查结果、修改代码并提交复审。</li>
             </ul>
             <div class="manual-note">
-              首次使用时，建议先完成“大模型配置”和“项目配置”，再到 GitLab 项目中接入 Webhook。
+              接入 GitLab 只需准备项目 URL 和个人 Access Token。保存项目时，系统会自动配置代码推送和合并请求通知。
             </div>
           </div>
         </section>
@@ -96,56 +96,42 @@
           <div class="section-head">
             <p class="section-index">02</p>
             <div>
-              <h2>配置 GitLab 代码库 Webhook</h2>
-              <p>让 GitLab 在 push 代码或更新 Merge Request 时，自动通知 Code Reviewer。</p>
+              <h2>获取并填写 GitLab Access Token</h2>
+              <p>准备好 GitLab 项目首页地址和个人访问令牌后，就可以接入仓库。点击图片可放大查看。</p>
             </div>
           </div>
           <div class="content-card">
             <ol class="manual-steps">
-              <li>创建Access Token</li>
-              <ul>
-                <li>在 GitLab 个人设置中，创建一个 Personal Access Token。</li>
+              <li>
+                <strong>创建个人访问令牌。</strong>登录 GitLab，点击头像进入个人设置，打开
+                <strong>Access Tokens</strong>（部分版本显示为 Personal access tokens）。
+                填写名称和有效期，在 Scopes 中勾选 <code>api</code>，点击 <strong>Create personal access token</strong>。
                 <div class="webhook-image-block">
-                  <el-image
-                      :src="gitlabAccessTokenImage"
-                      :preview-src-list="[gitlabAccessTokenImage]"
-                      preview-teleported
-                      fit="contain"
-                      alt="GitLab Webhook 配置"
-                      class="webhook-image"
-                  />
-                  <li>结果：</li>
-                  <el-image
-                      :src="gitlabAccessTokenResultImage"
-                      :preview-src-list="[gitlabAccessTokenResultImage]"
-                      preview-teleported
-                      fit="contain"
-                      alt="GitLab Webhook 配置"
-                      class="webhook-image"
-                  />
+                  <el-image :src="gitlabAccessTokenImage" :preview-src-list="[gitlabAccessTokenImage]"
+                    preview-teleported fit="contain" alt="GitLab 个人设置中创建 Access Token 并选择权限" class="webhook-image" />
                 </div>
-              </ul>
-              <li>配置 Webhook</li>
-              <ul>
-                <li>进入 GitLab 对应项目，打开 <strong>Settings / Integrations</strong>。</li>
-                <li>在 URL 填写系统提供的 Webhook 地址，当前平台回调接口为<code>http://10.12.8.132:8765/api/webhooks/gitlab</code>。</li>
-                <li>在 Secret Token 中填写<strong>仓库 Webhook 密钥</strong>，不能使用 API 凭据。同仓只配置一个 Webhook。</li>
-                <li>勾选你希望触发的事件，至少建议开启 <strong>Push events</strong> 和 <strong>Merge request events</strong>。</li>
+              </li>
+              <li>
+                <strong>复制刚生成的令牌。</strong>复制页面显示的 Personal Access Token 并妥善保存。离开页面后无法再次查看完整值，请勿发给他人。
                 <div class="webhook-image-block">
-                  <el-image
-                      :src="gitlabSettingImage"
-                      :preview-src-list="[gitlabSettingImage]"
-                      preview-teleported
-                      fit="contain"
-                      alt="GitLab Webhook 配置"
-                      class="webhook-image"
-                  />
+                  <el-image :src="gitlabAccessTokenResultImage" :preview-src-list="[gitlabAccessTokenResultImage]"
+                    preview-teleported fit="contain" alt="GitLab 生成令牌后的复制位置" class="webhook-image" />
                 </div>
-              </ul>
-
+              </li>
+              <li>
+                <strong>填写新建项目表单。</strong>回到 Code Reviewer，打开「项目管理」→「新建项目」。
+                在 <strong>GitLab URL</strong> 粘贴项目首页地址，在 <strong>GitLab Access Token</strong> 粘贴上一步复制的令牌。
+                点击令牌右侧的「测试连接」按钮，核对返回的项目名称和路径，然后选择审查分支。
+                <div class="webhook-image-block">
+                  <el-image :src="gitlabProjectFormImage" :preview-src-list="[gitlabProjectFormImage]"
+                    preview-teleported fit="contain" alt="新建项目填写 GitLab URL 和 Access Token，点击右侧测试连接" class="webhook-image" />
+                </div>
+              </li>
             </ol>
             <div class="manual-note">
-              如果项目已接入但始终没有生成审查记录，优先检查 Webhook 地址、Token、审查分支和 AI 审查开关是否配置正确。
+              <strong>同仓新增项目</strong>只需使用自己的 Access Token。系统自动复用原有 Webhook，无需 Maintainer 权限，也不用向其他项目索要令牌。
+              <br />
+              <strong>仓库首次接入</strong>时，系统会自动配置 Webhook。测试连接成功只表示能读取项目。如果保存时提示权限不足，请联系仓库的 Maintainer 或 Owner 完成首次接入。
             </div>
           </div>
         </section>
@@ -177,14 +163,15 @@
             <p class="section-index">04</p>
             <div>
               <h2>创建 / 配置项目</h2>
-              <p>同仓项目共用一个入站 Webhook，各自配置分支、API 凭据、Prompt、模型、模板、成员和通知。</p>
+              <p>同一仓库可以创建多个项目，每个项目独立配置审查分支、模型、模板、成员和通知。</p>
             </div>
           </div>
           <div class="content-card">
             <ol class="manual-steps">
               <li>进入 <strong>项目管理</strong> 页面，点击新建项目。</li>
-              <li>填写项目名称、GitLab 项目 URL 和本项目的 API 凭据。首次接入设置独立的仓库 Webhook 密钥，同仓后续项目留空。</li>
-              <li>刷新并选择分支。Push 匹配推送分支，MR 匹配目标分支。分支区分大小写，排除优先。留空覆盖全部分支，停用仍占用。如有冲突，请联系原负责人调整后重试。</li>
+              <li>填写项目名称和 GitLab URL，粘贴<a href="#webhook">第 02 节创建的 GitLab Access Token</a>，点击「测试连接」。</li>
+              <li>选择审查分支。Push 按推送分支匹配，MR 按目标分支匹配。分支名区分大小写，排除优先。审查分支留空会覆盖全部未排除的分支，停用项目仍占用分支。</li>
+              <li>同仓项目的审查范围不能重叠。例如，已有项目审查全部分支时，请先联系原负责人排除 <code>release</code>，再为新项目选择 <code>release</code>。如果收不到事件，请让仓库管理员确认原 Webhook 已启用 Push 和 Merge Request 事件，且没有过滤掉新增分支。</li>
               <li>指定项目 Owner。项目 Owner 负责审核整改结果。</li>
               <li>配置项目成员。项目成员拥有查看本项目数据和提交复审的权限。</li>
               <li>配置项目模板。项目模板用于区分 Java 后端、前端、Go、通用等不同技术栈项目的默认审查策略。</li>
@@ -196,13 +183,14 @@
                     :preview-src-list="[wechatPushImage]"
                     preview-teleported
                     fit="contain"
-                    alt="GitLab Webhook 配置"
+                    alt="企业微信通知配置"
                     class="webhook-image"
                 />
               </div>
             </ol>
             <div class="manual-note">
-              普通用户创建项目时，自己会自动成为该项目成员和 Owner；管理员创建项目时需要主动指定 Owner 和成员。
+              普通用户创建项目时会自动成为项目成员和 Owner。管理员创建时需要指定 Owner 和成员。
+              编辑时留空会保留原 Access Token，修改仓库地址时需重新输入。更新个人令牌不会改变仓库回调。
             </div>
           </div>
         </section>
@@ -212,7 +200,7 @@
             <p class="section-index">05</p>
             <div>
               <h2>日常使用流程</h2>
-              <p>完成模型、项目和 Webhook 配置后，系统会自动进入审查流程。</p>
+              <p>保存项目并开启 AI 审查后，推送代码或更新合并请求即可触发审查。</p>
             </div>
           </div>
           <div class="content-card">
@@ -348,7 +336,7 @@
 
 <script setup lang="ts">
 import { ref } from "vue";
-import gitlabSettingImage from "../../assets/images/gitlab-setting.png";
+import gitlabProjectFormImage from "../../assets/images/gitlab-project-form.png";
 import gitlabAccessTokenImage from "../../assets/images/gitlab-access-token.png";
 import gitlabAccessTokenResultImage from "../../assets/images/gitlab-access-token-result.png";
 import wechatPushImage from "../../assets/images/wechat-push.png";
@@ -357,7 +345,7 @@ const historyDialogVisible = ref(false);
 
 const sections = [
   { id: "overview", label: "开始前先了解这套系统" },
-  { id: "webhook", label: "配置 GitLab 代码库 Webhook" },
+  { id: "webhook", label: "获取并填写 GitLab Access Token" },
   { id: "llm", label: "创建 / 配置大模型" },
   { id: "project", label: "创建 / 配置项目" },
   { id: "usage", label: "日常使用流程" },
@@ -730,6 +718,15 @@ code {
 
 .webhook-image-block {
   margin-top: 8px;
+}
+
+#webhook .webhook-image {
+  width: min(100%, 620px);
+}
+
+#webhook .manual-steps li {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .webhook-image {

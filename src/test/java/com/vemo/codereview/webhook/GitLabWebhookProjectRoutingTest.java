@@ -416,7 +416,7 @@ class GitLabWebhookProjectRoutingTest {
         ProjectProfileEntity project = scoped("main", ORIGIN, "incoming");
         repositories.authenticate(42L, ORIGIN + "/team/app", "incoming");
         repositories.write(() -> {
-            repositories.validate(project, "rotated", true);
+            setHook(ORIGIN, "rotated");
             return null;
         });
         org.junit.jupiter.api.Assertions.assertThrows(com.vemo.codereview.common.exception.DomainException.class,
@@ -438,6 +438,19 @@ class GitLabWebhookProjectRoutingTest {
 
     private static final String ORIGIN = "https://gitlab.example.test";
 
+    private void setHook(String origin, String secret) {
+        String hash;
+        try {
+            byte[] bytes = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            hash = String.format("%064x", new java.math.BigInteger(1, bytes));
+        } catch (java.security.NoSuchAlgorithmException ex) {
+            throw new AssertionError(ex);
+        }
+        db.update("UPDATE gitlab_repository SET webhook_hash=?,legacy_webhook_hash=NULL "
+            + "WHERE origin=? AND gitlab_project_id=42", hash, origin);
+    }
+
     private ProjectProfileEntity scoped(String branch, String origin, String secret) {
         ProjectProfileEntity row = new ProjectProfileEntity();
         row.setProjectKey("p:" + java.util.UUID.randomUUID());
@@ -453,7 +466,8 @@ class GitLabWebhookProjectRoutingTest {
         row.setUpdatedAt(new Date());
         repositories.prepare(origin, 42L);
         transactions.executeWithoutResult(status -> {
-            repositories.validate(row, secret, false);
+            repositories.validate(row);
+            if (secret != null) setHook(origin, secret);
             projectProfileMapper.insert(row);
         });
         return row;
@@ -501,6 +515,27 @@ class GitLabWebhookProjectRoutingTest {
     }
 
     @Test
+    void sharedLegacyHookAuthenticatesBeforePushAndMrRoutingButNeverUsesTheNewToken() throws Exception {
+        ProjectProfileEntity a = scoped("main", ORIGIN, "original-hook");
+        db.update("UPDATE gitlab_repository SET legacy_webhook_hash=webhook_hash,webhook_hash=NULL");
+        ProjectProfileEntity b = scoped("release", ORIGIN, null);
+        deliver("api-release", ORIGIN, push("release")).andExpect(status().isBadRequest());
+        deliver("api-main", ORIGIN, mr("main", 1)).andExpect(status().isBadRequest());
+        mockMvc.perform(post("/api/webhooks/gitlab").header("X-Gitlab-Token", "original-hook")
+            .contentType(MediaType.APPLICATION_JSON).content("{\"project\":{\"id\":42}," + push("main") + "}"))
+            .andExpect(status().isBadRequest());
+        assertEquals(0L, reviewEventStoreMapper.selectCount(null));
+        deliver("original-hook", ORIGIN, push("main")).andExpect(status().isOk());
+        deliver("original-hook", ORIGIN, push("release")).andExpect(status().isOk());
+        deliver("original-hook", ORIGIN, push("release")).andExpect(status().isOk());
+        deliver("original-hook", ORIGIN, mr("release", 1)).andExpect(status().isOk());
+        assertEquals(1L, reviewTaskStoreMapper.selectCount(new QueryWrapper<CodeReviewTaskEntity>()
+            .eq("project_id", a.getId())));
+        assertEquals(2L, reviewTaskStoreMapper.selectCount(new QueryWrapper<CodeReviewTaskEntity>()
+            .eq("project_id", b.getId())));
+    }
+
+    @Test
     void shouldKeepLegacySecretUntilAdminRotationAndOnlyReadOwnPushKeys() throws Exception {
         ProjectProfileEntity a = scoped("main", ORIGIN, "incoming");
         db.update("UPDATE gitlab_repository SET webhook_hash=NULL");
@@ -517,7 +552,8 @@ class GitLabWebhookProjectRoutingTest {
         assertEquals(1L, reviewTaskStoreMapper.selectCount(null));
         transactions.executeWithoutResult(status -> {
             a.setReviewBranches("renamed");
-            repositories.validate(a, "incoming", true);
+            repositories.validate(a);
+            setHook(ORIGIN, "incoming");
             projectProfileMapper.updateById(a);
         });
         ProjectProfileEntity b = scoped("main", ORIGIN, null);

@@ -16,7 +16,6 @@ export interface ProjectUpsertPayload {
   sourcePlatform: string;
   gitlabProjectUrl: string;
   gitlabWebhookToken?: string;
-  repositoryWebhookSecret?: string;
   reviewBranches?: string;
   excludedReviewBranches?: string;
   ownerUserId?: number | null;

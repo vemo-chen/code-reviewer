@@ -72,7 +72,7 @@ public class ProjectCustomReviewBatchService {
         return repositories.write(() -> {
             ProjectProfileEntity current = repositories.lockCurrentProject(project, null);
             requireManager(current);
-            repositories.validate(current, null, false);
+            repositories.validate(current);
             return persistBatch(current, parsedRequest, branches, commitCandidates);
         });
     }
