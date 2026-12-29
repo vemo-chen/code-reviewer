@@ -1,5 +1,11 @@
 package com.vemo.codereview.common.config;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import lombok.Getter;
+import lombok.Setter;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties(prefix = "code-reviewer.app")
@@ -120,10 +126,29 @@ public class AppProperties {
         }
     }
 
+    @Getter
+    @Setter
+    public static class ReviewOutputLimits {
+        private int plan = 1024;
+        private int review = 6144;
+        private int omission = 4608;
+        private int path = 3072;
+        private int verify = 4096;
+        private int recheck = 2048;
+    }
+
     public static class ReviewContext {
         private int maxFiles = 20;
         private int maxFileBytes = 204800;
         private int maxRequestBodyBytes = 4194304;
+        private int maxBatchInputTokens = 24000;
+        private List<Long> investigationProjectIds = new ArrayList<>();
+        private int maxInvestigationFiles = 32;
+        private int maxExtraModelCalls = 32;
+        private boolean omissionReviewEnabled = true;
+        private boolean pathReviewEnabled = true;
+        private final ReviewOutputLimits outputLimits = new ReviewOutputLimits();
+        private Map<Long, List<String>> relatedSourcePaths = new LinkedHashMap<>();
         private int defaultContextLines = 30;
         private int highRiskContextLines = 60;
         private int maxSnippetsPerFile = 5;
@@ -142,6 +167,66 @@ public class AppProperties {
 
         public void setMaxFileBytes(int maxFileBytes) {
             this.maxFileBytes = maxFileBytes;
+        }
+
+        public Map<Long, List<String>> getRelatedSourcePaths() {
+            return relatedSourcePaths;
+        }
+
+        public void setRelatedSourcePaths(Map<Long, List<String>> relatedSourcePaths) {
+            this.relatedSourcePaths = relatedSourcePaths;
+        }
+
+        public List<Long> getInvestigationProjectIds() {
+            return investigationProjectIds;
+        }
+
+        public void setInvestigationProjectIds(List<Long> investigationProjectIds) {
+            this.investigationProjectIds = investigationProjectIds;
+        }
+
+        public int getMaxExtraModelCalls() {
+            return maxExtraModelCalls;
+        }
+
+        public void setMaxExtraModelCalls(int maxExtraModelCalls) {
+            this.maxExtraModelCalls = maxExtraModelCalls;
+        }
+
+        public boolean isOmissionReviewEnabled() {
+            return omissionReviewEnabled;
+        }
+
+        public void setOmissionReviewEnabled(boolean omissionReviewEnabled) {
+            this.omissionReviewEnabled = omissionReviewEnabled;
+        }
+
+        public boolean isPathReviewEnabled() {
+            return pathReviewEnabled;
+        }
+
+        public void setPathReviewEnabled(boolean pathReviewEnabled) {
+            this.pathReviewEnabled = pathReviewEnabled;
+        }
+
+        public ReviewOutputLimits getOutputLimits() {
+            return outputLimits;
+        }
+
+        public int getMaxInvestigationFiles() {
+            return maxInvestigationFiles;
+        }
+
+        public void setMaxInvestigationFiles(int maxInvestigationFiles) {
+            this.maxInvestigationFiles = maxInvestigationFiles;
+        }
+
+        public int getMaxBatchInputTokens() {
+            return maxBatchInputTokens;
+        }
+
+        public void setMaxBatchInputTokens(int maxBatchInputTokens) {
+            this.maxBatchInputTokens = maxBatchInputTokens;
         }
 
         public int getMaxRequestBodyBytes() {

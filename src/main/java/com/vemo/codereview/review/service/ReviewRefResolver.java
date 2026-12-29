@@ -1,6 +1,7 @@
 package com.vemo.codereview.review.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.vemo.codereview.platform.gitlab.model.GitLabChangesPayload;
 import com.vemo.codereview.review.entity.CodeReviewEventEntity;
 import com.vemo.codereview.review.mapper.ReviewEventStoreMapper;
 import com.vemo.codereview.review.model.ReviewExecutionContext;
@@ -28,25 +29,40 @@ public class ReviewRefResolver {
             context.setHeadSha(context.getTargetId());
             return;
         }
+        GitLabChangesPayload changes = context.getMergeRequestChanges();
+        GitLabChangesPayload.DiffRefs refs = changes == null ? null : changes.getDiffRefs();
+        String base = refs == null ? null : refs.getBaseSha();
         if ("push".equals(context.getTargetType())) {
             context.setSourceRef(context.getAfterSha());
             context.setHeadSha(context.getAfterSha());
-            context.setTargetRef(context.getBeforeSha());
+            context.setTargetRef(StringUtils.hasText(base) ? base : context.getBeforeSha());
             return;
         }
-        GitLabWebhookPayload payload = readPayload(context.getEventId());
-        if (payload == null || payload.getObjectAttributes() == null) {
-            context.setSourceRef(context.getTargetId());
-            return;
+        String head = context.getHeadSha();
+        if (changes != null) {
+            String diffHead = refs == null ? null : refs.getHeadSha();
+            if (StringUtils.hasText(diffHead)) {
+                head = diffHead;
+            } else if (StringUtils.hasText(changes.getSha())) {
+                head = changes.getSha();
+            }
+            context.setTargetRef(StringUtils.hasText(base) ? base : changes.getTargetBranch());
         }
-        if (payload.getObjectAttributes().getLastCommit() != null
-            && StringUtils.hasText(payload.getObjectAttributes().getLastCommit().getId())) {
-            context.setHeadSha(payload.getObjectAttributes().getLastCommit().getId());
-            context.setSourceRef(payload.getObjectAttributes().getLastCommit().getId());
-        } else {
-            context.setSourceRef(payload.getObjectAttributes().getSourceBranch());
+        if (!StringUtils.hasText(head)) {
+            GitLabWebhookPayload payload = readPayload(context.getEventId());
+            if (payload != null && payload.getObjectAttributes() != null) {
+                GitLabWebhookPayload.MergeRequestAttributes attributes = payload.getObjectAttributes();
+                if (attributes.getLastCommit() != null) {
+                    head = attributes.getLastCommit().getId();
+                }
+                if (!StringUtils.hasText(context.getTargetRef())) {
+                    context.setTargetRef(attributes.getTargetBranch());
+                }
+            }
         }
-        context.setTargetRef(payload.getObjectAttributes().getTargetBranch());
+        // Without a pinned head, stay diff-only. An MR iid or moving branch can select unrelated code.
+        context.setHeadSha(head);
+        context.setSourceRef(head);
     }
 
     private GitLabWebhookPayload readPayload(Long eventId) {

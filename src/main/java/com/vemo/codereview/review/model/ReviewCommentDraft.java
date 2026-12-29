@@ -12,6 +12,9 @@ public class ReviewCommentDraft {
     private String category;
     private String message;
     private String suggestion;
+    private String existingCode;
+    // Only the locator can populate this from a verified quote or a visible new-side snippet.
+    private String verifiedCurrentCode;
     private String suggestedCode;
     private Integer codeStartLine;
     private Integer codeEndLine;

@@ -1,16 +1,21 @@
 package com.vemo.codereview.review;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.vemo.codereview.common.exception.DomainException;
 import com.vemo.codereview.llm.model.ChatCompletionResponse;
+import com.vemo.codereview.review.model.ReviewCommentDraft;
 import com.vemo.codereview.review.model.ReviewSummary;
 import com.vemo.codereview.review.service.ReviewResponseParser;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Collections;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class ReviewResultParserTest {
 
@@ -147,5 +152,66 @@ class ReviewResultParserTest {
             summary.getComments().get(0).getMessage());
         assertEquals("/**\n * 地理坐标计算工具类\n */",
             summary.getComments().get(0).getSuggestedCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"comments\":null}", "{\"comments\":\"[]\"}", "{\"comments\":{}}",
+        "{\"comments\":[null]}", "{\"comments\":[\"invalid\"]}"})
+    void shouldRejectMissingOrMalformedComments(String json) {
+        DomainException failure = assertThrows(DomainException.class, () -> parse(json));
+
+        assertEquals("REVIEW_RESULT_PARSE_ERROR", failure.getCode());
+    }
+
+    @Test
+    void shouldNotExposeExistingCodeInParseFailures() {
+        String invalid = "{\"comments\":[{\"existingCode\":\"privateSourceMarker();\",broken}]}";
+
+        DomainException failure = assertThrows(DomainException.class, () -> parse(invalid));
+
+        assertEquals("REVIEW_RESULT_PARSE_ERROR", failure.getCode());
+        assertFalse(failure.getMessage().contains("privateSourceMarker"));
+    }
+
+    @Test
+    void shouldAcceptExplicitEmptyComments() {
+        assertEquals(0, parse("{\"comments\":[]}").getComments().size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"null", "0", "-3", "\"3\"", "1.2", "2147483648"})
+    void shouldRequireConfirmationWhenLineIsNotAPositiveInteger(String line) {
+        ReviewCommentDraft comment = parse("{\"comments\":[{\"filePath\":\"A.java\",\"message\":\"检查位置\","
+            + "\"line\":" + line + ",\"codeStartLine\":-1,\"codeEndLine\":0,\"evidenceType\":\"DIFF_WITH_CONTEXT\"}]}")
+            .getComments().get(0);
+
+        assertNull(comment.getLine());
+        assertNull(comment.getCodeStartLine());
+        assertNull(comment.getCodeEndLine());
+        assertEquals("NEEDS_CONFIRMATION", comment.getEvidenceType());
+    }
+
+    @Test
+    void shouldUseOnlyEvidenceTypesFromTheReviewContract() {
+        ReviewSummary summary = parse("{\"comments\":["
+            + "{\"filePath\":\"A.java\",\"message\":\"旧格式\",\"line\":1},"
+            + "{\"filePath\":\"A.java\",\"message\":\"无效依据\",\"line\":2,\"evidenceType\":\"unknown\"},"
+            + "{\"filePath\":\"A.java\",\"message\":\"缺少行号\"},"
+            + "{\"filePath\":\"A.java\",\"message\":\"上下文\",\"line\":3,\"evidenceType\":\"diff_with_context\"}]}");
+
+        assertEquals("DIFF_ONLY", summary.getComments().get(0).getEvidenceType());
+        assertEquals("NEEDS_CONFIRMATION", summary.getComments().get(1).getEvidenceType());
+        assertEquals("NEEDS_CONFIRMATION", summary.getComments().get(2).getEvidenceType());
+        assertEquals("DIFF_WITH_CONTEXT", summary.getComments().get(3).getEvidenceType());
+    }
+
+    private ReviewSummary parse(String json) {
+        ChatCompletionResponse.Message message = new ChatCompletionResponse.Message();
+        message.setContent(json);
+        ChatCompletionResponse.Choice choice = new ChatCompletionResponse.Choice();
+        choice.setMessage(message);
+        ChatCompletionResponse response = new ChatCompletionResponse();
+        response.setChoices(Collections.singletonList(choice));
+        return new ReviewResponseParser(new ObjectMapper()).parse(response);
     }
 }

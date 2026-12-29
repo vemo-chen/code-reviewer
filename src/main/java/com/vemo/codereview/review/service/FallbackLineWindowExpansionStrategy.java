@@ -24,23 +24,19 @@ public class FallbackLineWindowExpansionStrategy extends AbstractTextContextExpa
         String fileContent,
         List<Integer> changedLines,
         ReviewContextRisk risk) {
-        if (!StringUtils.hasText(fileContent)) {
+        if (!StringUtils.hasText(fileContent) || CollectionUtils.isEmpty(changedLines)) {
             return Collections.emptyList();
         }
         List<String> lines = lines(fileContent);
-        if (lines.isEmpty()) {
-            return Collections.emptyList();
-        }
-        int contextLines = risk == null ? 30 : risk.getContextLines();
-        if (CollectionUtils.isEmpty(changedLines)) {
-            return Collections.singletonList(snippet("file head", lines, 1, Math.min(lines.size(), contextLines * 2 + 1)));
-        }
+        int lastLine = fileContent.endsWith("\n") ? lines.size() - 1 : lines.size();
+        int contextLines = risk == null ? 30 : Math.max(0, risk.getContextLines());
         List<Range> ranges = new ArrayList<Range>();
         for (Integer changedLine : changedLines) {
-            if (changedLine == null) {
+            if (changedLine == null || changedLine < 1 || changedLine > lastLine) {
                 continue;
             }
-            ranges.add(new Range(Math.max(1, changedLine - contextLines), Math.min(lines.size(), changedLine + contextLines)));
+            int end = (int) Math.min(lastLine, (long) changedLine + contextLines);
+            ranges.add(new Range(Math.max(1, changedLine - contextLines), end));
         }
         return toSnippets(lines, merge(ranges));
     }

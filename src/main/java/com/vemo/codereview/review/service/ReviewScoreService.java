@@ -4,11 +4,9 @@ import com.vemo.codereview.review.model.ReviewCommentDraft;
 import com.vemo.codereview.review.model.ReviewSummary;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -26,63 +24,42 @@ public class ReviewScoreService {
         if (summary.getSuggestedScore() == null) {
             suggestedScore = DEFAULT_SUGGESTED_SCORE;
         }
-        int deductionScore = calculateHardRuleDeduction(summary.getComments());
+        Map<String, Integer> countsBySeverity = countHardRulesBySeverity(summary.getComments());
+        int deductionScore = countsBySeverity.entrySet().stream()
+            .mapToInt(entry -> resolveDeduction(entry.getKey()) * entry.getValue()).sum();
         int finalScore = Math.max(0, suggestedScore - deductionScore);
 
         summary.setSuggestedScore(suggestedScore);
         summary.setDeductionScore(deductionScore);
         summary.setFinalScore(finalScore);
-        summary.setScoreReason(buildScoreReason(summary.getComments(), suggestedScore, deductionScore, finalScore));
+        summary.setScoreReason(buildScoreReason(countsBySeverity, suggestedScore, finalScore));
     }
 
-    private int calculateHardRuleDeduction(List<ReviewCommentDraft> comments) {
+    private Map<String, Integer> countHardRulesBySeverity(List<ReviewCommentDraft> comments) {
+        Map<String, Integer> counts = new LinkedHashMap<>();
         if (comments == null || comments.isEmpty()) {
-            return 0;
+            return counts;
         }
-        Set<String> deductedProblemTypes = new LinkedHashSet<String>();
-        int total = 0;
+        Map<String, String> strongestByProblem = new LinkedHashMap<>();
         for (ReviewCommentDraft comment : comments) {
             if (!isHardRuleViolation(comment)) {
                 continue;
             }
-            String problemTypeKey = buildProblemTypeKey(comment);
-            if (!deductedProblemTypes.add(problemTypeKey)) {
-                continue;
-            }
-            total += resolveDeduction(comment.getSeverity());
+            strongestByProblem.merge(buildProblemTypeKey(comment), normalizeSeverity(comment.getSeverity()),
+                (first, next) -> resolveDeduction(first) >= resolveDeduction(next) ? first : next);
         }
-        return total;
+        for (String severity : strongestByProblem.values()) {
+            counts.merge(severity, 1, Integer::sum);
+        }
+        return counts;
     }
 
-    private String buildScoreReason(List<ReviewCommentDraft> comments, int suggestedScore, int deductionScore, int finalScore) {
+    private String buildScoreReason(Map<String, Integer> countsBySeverity, int suggestedScore, int finalScore) {
         List<String> parts = new ArrayList<String>();
         parts.add("模型建议分: " + suggestedScore);
 
-        if (comments == null || comments.isEmpty() || deductionScore <= 0) {
-            parts.add("未命中项目硬性规则扣分");
-            parts.add("最终得分: " + finalScore);
-            return String.join("；", parts);
-        }
-
-        Map<String, Integer> countsBySeverity = new LinkedHashMap<String, Integer>();
-        Set<String> deductedProblemTypes = new LinkedHashSet<String>();
-        for (ReviewCommentDraft comment : comments) {
-            if (!isHardRuleViolation(comment)) {
-                continue;
-            }
-            String problemTypeKey = buildProblemTypeKey(comment);
-            if (!deductedProblemTypes.add(problemTypeKey)) {
-                continue;
-            }
-            String severity = normalizeSeverity(comment.getSeverity());
-            Integer count = countsBySeverity.get(severity);
-            countsBySeverity.put(severity, count == null ? 1 : count + 1);
-        }
-
         if (countsBySeverity.isEmpty()) {
             parts.add("未命中项目硬性规则扣分");
-            parts.add("最终得分: " + finalScore);
-            return String.join("；", parts);
         }
 
         for (Map.Entry<String, Integer> entry : countsBySeverity.entrySet()) {
@@ -95,16 +72,19 @@ public class ReviewScoreService {
     }
 
     private boolean isHardRuleViolation(ReviewCommentDraft comment) {
-        if (comment == null || !StringUtils.hasText(comment.getCategory())) {
+        if (comment == null || !StringUtils.hasText(comment.getCategory()) || !StringUtils.hasText(comment.getMessage())
+            || "NEEDS_CONFIRMATION".equalsIgnoreCase(comment.getEvidenceType())) {
             return false;
         }
-        return comment.getCategory().toUpperCase(Locale.ROOT).contains("HARD_RULE") || comment.getCategory().contains("Project hard rule");
+        String category = comment.getCategory().trim().toUpperCase(Locale.ROOT);
+        return "项目硬性规范".equals(category) || "项目硬性规则".equals(category)
+            || "PROJECT HARD RULE".equals(category) || "PROJECT_HARD_RULE".equals(category)
+            || "HARD_RULE".equals(category) || "HARD_RULES".equals(category);
     }
 
     private String buildProblemTypeKey(ReviewCommentDraft comment) {
-        String category = normalizeText(comment.getCategory());
-        String message = normalizeText(comment.getMessage());
-        return category + "|" + message;
+        // All accepted category labels denote the same hard-rule class across files.
+        return normalizeText(comment.getMessage());
     }
 
     private String normalizeText(String value) {

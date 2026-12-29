@@ -1,5 +1,6 @@
 package com.vemo.codereview.review.model;
 
+import java.util.ArrayList;
 import java.util.List;
 import lombok.Getter;
 import lombok.Setter;
@@ -10,12 +11,9 @@ public class ReviewSemanticUnit {
     private String unitKey;
     private String filePath;
     private String changeType;
-    private String semanticType;
-    private Integer startLine;
-    private Integer endLine;
     private String diff;
-    private String ref;
-    private String expandedCode;
+    private List<ReviewCodeSnippet> contextSnippets = new ArrayList<>();
+    private List<ReviewCodeSnippet> oldSnippets = new ArrayList<>();
+    private List<ReviewCodeSnippet> relatedSnippets = new ArrayList<>();
     private List<String> riskHints;
-    private Boolean truncated;
 }

@@ -10,13 +10,17 @@ import static org.mockito.Mockito.verify;
 import com.vemo.codereview.CodeReviewerApplication;
 import com.vemo.codereview.platform.gitlab.service.GitLabCommentPublisher;
 import com.vemo.codereview.platform.gitlab.service.GitLabReviewTargetService;
+import com.vemo.codereview.review.entity.CodeReviewCommentCodeSnapshotEntity;
 import com.vemo.codereview.review.entity.CodeReviewCommentEntity;
 import com.vemo.codereview.review.entity.CodeReviewResultEntity;
+import com.vemo.codereview.review.mapper.ReviewCommentCodeSnapshotMapper;
 import com.vemo.codereview.review.mapper.ReviewCommentStoreMapper;
 import com.vemo.codereview.review.mapper.ReviewResultStoreMapper;
 import com.vemo.codereview.review.model.ReviewExecutionContext;
 import java.util.Date;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatchers;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
@@ -41,6 +45,9 @@ class GitLabCommentPublisherTest {
 
     @Autowired
     private ReviewCommentStoreMapper codeReviewCommentMapper;
+
+    @Autowired
+    private ReviewCommentCodeSnapshotMapper snapshots;
 
     @MockBean
     private GitLabReviewTargetService gitLabReviewTargetService;
@@ -239,5 +246,92 @@ class GitLabCommentPublisherTest {
             org.mockito.ArgumentMatchers.eq("merge-empty-sha"),
             org.mockito.ArgumentMatchers.contains("No issues requiring fixes were found."),
             org.mockito.ArgumentMatchers.isNull());
+    }
+
+    @Test
+    void shouldKeepUnconfirmedFindingsSeparateFromLegacyCommentsWithoutSnapshots() {
+        CodeReviewResultEntity result = resultWithPendingFinding(106L);
+        CodeReviewCommentEntity confirmed = new CodeReviewCommentEntity();
+        confirmed.setResultId(result.getId());
+        confirmed.setFilePath("Confirmed.java");
+        confirmed.setLineNo(13);
+        confirmed.setSeverity("MEDIUM");
+        confirmed.setCategory("Correctness");
+        confirmed.setMessage("已确认的问题");
+        confirmed.setSuggestion("修复明确问题");
+        confirmed.setCommentHash("confirmed");
+        confirmed.setCreatedAt(new Date());
+        codeReviewCommentMapper.insert(confirmed);
+
+        assertTrue(gitLabCommentPublisher.publishMergeRequest(1001L, "19", result));
+        assertFalse(gitLabCommentPublisher.publishMergeRequest(1001L, "19", result));
+
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        verify(gitLabReviewTargetService).publishMergeRequestNote(ArgumentMatchers.isNull(), ArgumentMatchers.eq(1001L),
+            ArgumentMatchers.eq("19"), body.capture(), ArgumentMatchers.isNull());
+        String note = body.getValue();
+        int boundary = note.indexOf("## 待确认");
+        assertTrue(boundary > note.indexOf("## 明确问题"));
+        assertTrue(note.substring(0, boundary).contains("已确认的问题"));
+        assertTrue(note.substring(0, boundary).contains("修复明确问题"));
+        assertTrue(note.substring(0, boundary).contains("Line: 13"));
+        assertFalse(note.substring(0, boundary).contains("可疑分支"));
+        assertTrue(note.substring(boundary).contains("可疑分支"));
+        assertTrue(note.substring(boundary).contains("Pending.java"));
+        assertTrue(note.substring(boundary).contains("不阻断合并"));
+        assertFalse(note.substring(boundary).contains("Line:"));
+        assertFalse(note.contains("CRITICAL"));
+        assertFalse(note.contains("禁止合并"));
+    }
+
+    @Test
+    void shouldPublishOnlyPendingFindingsAsNonBlockingChecksOnMergedCommit() {
+        CodeReviewResultEntity result = resultWithPendingFinding(107L);
+
+        assertTrue(gitLabCommentPublisher.publishMergedMrCommit(
+            null, 1001L, "merge-pending", "Review", "main", result, null));
+
+        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
+        verify(gitLabReviewTargetService).publishCommitNote(ArgumentMatchers.isNull(), ArgumentMatchers.eq(1001L),
+            ArgumentMatchers.eq("merge-pending"), body.capture(), ArgumentMatchers.isNull());
+        assertTrue(body.getValue().contains("## 待确认"));
+        assertTrue(body.getValue().contains("可疑分支"));
+        assertFalse(body.getValue().contains("## 明确问题"));
+        assertFalse(body.getValue().contains("禁止合并"));
+        assertFalse(body.getValue().contains("CRITICAL"));
+        assertFalse(body.getValue().contains("No issues requiring fixes were found."));
+    }
+
+    private CodeReviewResultEntity resultWithPendingFinding(Long taskId) {
+        Date now = new Date();
+        CodeReviewResultEntity result = new CodeReviewResultEntity();
+        result.setTaskId(taskId);
+        result.setProviderName("provider");
+        result.setModelName("model");
+        result.setRiskLevel("CRITICAL");
+        result.setSummary("禁止合并");
+        result.setAdvice("禁止合并");
+        result.setCreatedAt(now);
+        codeReviewResultMapper.insert(result);
+
+        CodeReviewCommentEntity pending = new CodeReviewCommentEntity();
+        pending.setResultId(result.getId());
+        pending.setFilePath("Pending.java");
+        pending.setLineNo(77);
+        pending.setSeverity("CRITICAL");
+        pending.setCategory("项目硬性规范");
+        pending.setMessage("可疑分支");
+        pending.setSuggestion("禁止合并");
+        pending.setCommentHash("pending");
+        pending.setCreatedAt(now);
+        codeReviewCommentMapper.insert(pending);
+
+        CodeReviewCommentCodeSnapshotEntity snapshot = new CodeReviewCommentCodeSnapshotEntity();
+        snapshot.setCommentId(pending.getId());
+        snapshot.setFilePath(pending.getFilePath());
+        snapshot.setEvidenceType("NEEDS_CONFIRMATION");
+        snapshot.setCreatedAt(now);
+        snapshots.insert(snapshot);
+        return result;
     }
 }

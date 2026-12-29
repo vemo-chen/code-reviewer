@@ -15,6 +15,10 @@ public class ReviewFileContext {
     private String contentStatus;
     private String skipReason;
     private List<ReviewCodeSnippet> snippets;
+    private String oldRef;
+    private String oldPath;
+    private String oldContentStatus;
+    private List<ReviewCodeSnippet> oldSnippets;
     private List<String> riskHints;
     private Boolean truncated;
 }

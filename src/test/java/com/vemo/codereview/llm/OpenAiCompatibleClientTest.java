@@ -1,10 +1,13 @@
 package com.vemo.codereview.llm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.vemo.codereview.common.exception.DomainException;
 import com.vemo.codereview.llm.client.OpenAiCompatibleClient;
 import com.vemo.codereview.llm.model.ChatCompletionRequest;
 import com.vemo.codereview.llm.model.ChatCompletionResponse;
@@ -87,6 +90,20 @@ class OpenAiCompatibleClientTest {
 
         RecordedRequest recordedRequest = mockWebServer.takeRequest();
         assertEquals("/v1/chat/completions", recordedRequest.getPath());
+    }
+
+    @Test
+    void shouldRecognizeInputLimitsWithoutCopyingProviderTextToTaskErrors() {
+        LlmRuntimeConfig config = buildRuntimeConfig(mockWebServer.url("").toString());
+        for (int status : new int[] {400, 401, 413, 429}) {
+            mockWebServer.enqueue(new MockResponse().setResponseCode(status)
+                .setBody("{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"sentinel-source\"}}"));
+            DomainException failure = assertThrows(DomainException.class,
+                () -> createClient().chatCompletion(buildRequest(), config));
+            assertEquals(status == 400 || status == 413 ? "LLM_INPUT_TOO_LARGE" : "LLM_API_ERROR", failure.getCode());
+            assertTrue(failure.getMessage().contains(String.valueOf(status)));
+            assertFalse(failure.getMessage().contains("sentinel-source"));
+        }
     }
 
     private OpenAiCompatibleClient createClient() {

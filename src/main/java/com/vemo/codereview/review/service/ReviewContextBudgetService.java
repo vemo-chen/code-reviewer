@@ -23,6 +23,10 @@ public class ReviewContextBudgetService {
         return appProperties.getReviewContext().getMaxFileBytes();
     }
 
+    public int maxBatchInputTokens() {
+        return appProperties.getReviewContext().getMaxBatchInputTokens();
+    }
+
     public int maxRequestBodyBytes() {
         return appProperties.getReviewContext().getMaxRequestBodyBytes();
     }

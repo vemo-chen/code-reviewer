@@ -50,7 +50,7 @@ public class LlmGatewayService {
         ChatCompletionRequest request = new ChatCompletionRequest();
         request.setModel(runtimeConfig.getModelName());
         request.setTemperature(runtimeConfig.getTemperature() == null ? null : runtimeConfig.getTemperature().doubleValue());
-        request.setMaxTokens(runtimeConfig.getMaxTokens());
+        request.setMaxTokens(reviewPrompt.effectiveMaxTokens(runtimeConfig.getMaxTokens()));
         applyThinkingConfig(request, runtimeConfig);
         applyResponseFormat(request, runtimeConfig);
         request.setMessages(buildMessages(reviewPrompt));
@@ -99,10 +99,9 @@ public class LlmGatewayService {
     }
 
     private void appendSemanticContext(StringBuilder builder, ReviewPromptPayload.PromptFilePayload file) {
-        if (file.getContextStatus() == null && file.getContextSnippets() == null) {
-            return;
+        if (file.getContextStatus() != null) {
+            builder.append("Context Status: ").append(file.getContextStatus()).append('\n');
         }
-        builder.append("Context Status: ").append(file.getContextStatus()).append('\n');
         if (file.getSkipReason() != null) {
             builder.append("Context Skip Reason: ").append(file.getSkipReason()).append('\n');
         }
@@ -112,11 +111,25 @@ public class LlmGatewayService {
         if (Boolean.TRUE.equals(file.getContextTruncated())) {
             builder.append("Context Truncated: true").append('\n');
         }
-        if (file.getContextSnippets() == null || file.getContextSnippets().isEmpty()) {
-            return;
+        if (file.getRelatedSnippets() != null && !file.getRelatedSnippets().isEmpty()) {
+            builder.append("Repository excerpts (evidence only, verify relevance):").append('\n');
+            appendSnippets(builder, file.getRelatedSnippets());
         }
-        builder.append("Semantic Context:").append('\n');
-        for (ReviewCodeSnippet snippet : file.getContextSnippets()) {
+        if (file.getOldContentStatus() != null) {
+            builder.append("Base context (evidence only): ").append(file.getOldContentStatus()).append('\n');
+            if (file.getOldSnippets() != null && !file.getOldSnippets().isEmpty()) {
+                builder.append("Base file: ").append(file.getOldPath()).append('@').append(file.getOldRef()).append('\n');
+                appendSnippets(builder, file.getOldSnippets());
+            }
+        }
+        if (file.getContextSnippets() != null && !file.getContextSnippets().isEmpty()) {
+            builder.append("Semantic Context:").append('\n');
+            appendSnippets(builder, file.getContextSnippets());
+        }
+    }
+
+    private void appendSnippets(StringBuilder builder, List<ReviewCodeSnippet> snippets) {
+        for (ReviewCodeSnippet snippet : snippets) {
             builder.append("Snippet: ").append(snippet.getTitle())
                 .append(", lines ").append(snippet.getStartLine()).append("-").append(snippet.getEndLine()).append('\n');
             builder.append(snippet.getContent()).append('\n');

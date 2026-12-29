@@ -1,9 +1,11 @@
 package com.vemo.codereview.platform.gitlab;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.vemo.codereview.common.config.GitLabProperties;
+import com.vemo.codereview.common.exception.DomainException;
 import com.vemo.codereview.platform.gitlab.model.GitLabBranchPayload;
 import com.vemo.codereview.platform.gitlab.client.GitLabApiClient;
 import com.vemo.codereview.platform.gitlab.model.GitLabChangesPayload;
@@ -11,6 +13,7 @@ import com.vemo.codereview.platform.gitlab.model.GitLabCommitPayload;
 import com.vemo.codereview.platform.gitlab.model.GitLabCommitNoteRequest;
 import com.vemo.codereview.platform.gitlab.model.GitLabNoteRequest;
 import com.vemo.codereview.platform.gitlab.model.GitLabProjectPayload;
+import com.vemo.codereview.review.service.ChangeReviewFilter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.util.List;
@@ -21,6 +24,8 @@ import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class GitLabApiClientTest {
 
@@ -137,7 +142,7 @@ class GitLabApiClientTest {
         mockWebServer.enqueue(new MockResponse()
             .setHeader("Content-Type", "application/json")
             .setBody("{\"id\":501,\"iid\":7,\"title\":\"Add review pipeline\",\"target_branch\":\"main\","
-                + "\"sha\":\"current\",\"diff_refs\":{\"head_sha\":\"diff-head\"},"
+                + "\"sha\":\"current\",\"diff_refs\":{\"head_sha\":\"diff-head\",\"base_sha\":\"base\",\"start_sha\":\"start\"},"
                 + "\"changes\":[{\"old_path\":\"src/A.java\",\"new_path\":\"src/A.java\",\"diff\":\"@@ -1 +1 @@\",\"new_file\":false,\"deleted_file\":false,\"renamed_file\":false}]}"));
 
         GitLabChangesPayload response = gitLabApiClient.getMergeRequestChanges(
@@ -154,9 +159,52 @@ class GitLabApiClientTest {
         assertEquals("main", response.getTargetBranch());
         assertEquals("current", response.getSha());
         assertEquals("diff-head", response.getDiffRefs().getHeadSha());
+        assertEquals("base", response.getDiffRefs().getBaseSha());
+        assertEquals("start", response.getDiffRefs().getStartSha());
         assertEquals(1, response.getChanges().size());
         assertEquals("src/A.java", response.getChanges().get(0).getNewPath());
         assertEquals(Boolean.FALSE, response.getChanges().get(0).getNewFile());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "null", "{}", "{\"changes\":null}", "{\"changes\":[null]}",
+        "{\"overflow\":true,\"changes\":[]}",
+        "{\"changes_count\":\"1000+\",\"changes\":[]}",
+        "{\"changes_count\":\"2\",\"changes\":[{\"new_path\":\"A.java\",\"diff\":\"+a\"}]}",
+        "{\"changes\":[{\"diff\":\"+a\"}]}"
+    })
+    void rejectsIncompleteMergeRequestDiff(String body) {
+        mockWebServer.enqueue(new MockResponse().setBody(body));
+        DomainException error = assertThrows(DomainException.class, () ->
+            gitLabApiClient.getMergeRequestChanges(mockWebServer.url("").toString(), 1001L, "7", "token"));
+        assertEquals("GITLAB_DIFF_INCOMPLETE", error.getCode());
+    }
+
+    @Test
+    void filtersGeneratedFilesBeforeRequiringAnAvailablePatch() {
+        mockWebServer.enqueue(new MockResponse().setBody("{\"changes_count\":\"3\",\"changes\":["
+            + "{\"new_path\":\"A.java\",\"diff\":\"+a\"},"
+            + "{\"new_path\":\"Generated.java\",\"generated_file\":true,\"too_large\":true},"
+            + "{\"new_path\":\"dist/bundle.js\",\"collapsed\":true}]}"));
+        List<GitLabChangesPayload.Change> changes = gitLabApiClient.getMergeRequestChanges(
+            mockWebServer.url("").toString(), 1001L, "7", "token").getChanges();
+        assertEquals(3, changes.size());
+        assertEquals(1, new ChangeReviewFilter().filterReviewableChanges(changes, "").size());
+    }
+
+    @Test
+    void distinguishesEmptyChangesAndMetadataOnlyChangesFromIncompleteDiffs() {
+        mockWebServer.enqueue(new MockResponse().setBody("{\"changes_count\":\"0\",\"changes\":[]}"));
+        mockWebServer.enqueue(new MockResponse().setBody("{\"changes_count\":\"2\",\"changes\":["
+            + "{\"old_path\":\"A.java\",\"new_path\":\"B.java\",\"renamed_file\":true,\"diff\":\"\"},"
+            + "{\"new_path\":\"script\",\"a_mode\":\"100644\",\"b_mode\":\"100755\",\"diff\":\"\"}]}"));
+        String origin = mockWebServer.url("").toString();
+        assertTrue(gitLabApiClient.getMergeRequestChanges(origin, 1001L, "7", "token").getChanges().isEmpty());
+        List<GitLabChangesPayload.Change> changes = gitLabApiClient.getMergeRequestChanges(origin, 1001L, "8", "token").getChanges();
+        assertEquals(2, changes.size());
+        assertEquals("100644", changes.get(1).getAMode());
+        assertEquals("100755", changes.get(1).getBMode());
     }
 
     @Test
@@ -173,11 +221,94 @@ class GitLabApiClientTest {
         );
 
         RecordedRequest request = mockWebServer.takeRequest();
-        assertEquals("/api/v4/projects/1001/repository/commits/abcdef123456/diff", request.getPath());
+        assertEquals("/api/v4/projects/1001/repository/commits/abcdef123456/diff?per_page=100&page=1", request.getPath());
         assertEquals("gitlab-access-token", request.getHeader("PRIVATE-TOKEN"));
         assertEquals(1, changes.size());
         assertEquals("src/A.java", changes.get(0).getNewPath());
         assertEquals(Boolean.FALSE, changes.get(0).getDeletedFile());
+    }
+
+    @Test
+    void followsCommitDiffPagesAtTheTrustedOrigin() throws Exception {
+        mockWebServer.enqueue(new MockResponse().setHeader("X-Next-Page", "2")
+            .setBody("[{\"new_path\":\"one.java\",\"diff\":\"+a\"}]"));
+        mockWebServer.enqueue(new MockResponse().setHeader("Link", "<https://other.invalid/?page=3>; rel=\"next\"")
+            .setBody("[{\"new_path\":\"two.java\",\"diff\":\"+b\"}]"));
+        mockWebServer.enqueue(new MockResponse().setHeader("X-Next-Page", "")
+            .setBody("[{\"new_path\":\"three.java\",\"diff\":\"+c\"}]"));
+
+        List<GitLabChangesPayload.Change> result = gitLabApiClient.getCommitDiff(
+            mockWebServer.url("").toString(), 1001L, "abc", "token");
+
+        assertEquals(3, result.size());
+        assertEquals("three.java", result.get(2).getNewPath());
+        for (int page = 1; page <= 3; page++) {
+            RecordedRequest request = mockWebServer.takeRequest();
+            assertEquals("/api/v4/projects/1001/repository/commits/abc/diff?per_page=100&page=" + page, request.getPath());
+            assertEquals("token", request.getHeader("PRIVATE-TOKEN"));
+        }
+    }
+
+    @Test
+    void probesAnotherPageWhenAFullPageHasNoPaginationHeaders() {
+        StringBuilder body = new StringBuilder("[");
+        for (int index = 0; index < 100; index++) {
+            if (index != 0) body.append(',');
+            body.append("{\"new_path\":\"file").append(index).append("\",\"diff\":\"+a\"}");
+        }
+        mockWebServer.enqueue(new MockResponse().setBody(body.append(']').toString()));
+        mockWebServer.enqueue(new MockResponse().setBody("[]"));
+        assertEquals(100, gitLabApiClient.getCommitDiff(mockWebServer.url("").toString(), 1L, "abc", "t").size());
+        assertEquals(2, mockWebServer.getRequestCount());
+    }
+
+    @Test
+    void rejectsRepeatedFilesWhenServerIgnoresPagination() {
+        String body = "[{\"new_path\":\"one.java\",\"diff\":\"+a\"}]";
+        mockWebServer.enqueue(new MockResponse().setHeader("X-Next-Page", "2").setBody(body));
+        mockWebServer.enqueue(new MockResponse().setBody(body));
+        DomainException error = assertThrows(DomainException.class, () ->
+            gitLabApiClient.getCommitDiff(mockWebServer.url("").toString(), 1L, "abc", "t"));
+        assertEquals("GITLAB_DIFF_INCOMPLETE", error.getCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"null", "[null]", "[{}]", "[]"})
+    void rejectsIncompleteCommitDiffEvenOnLaterPages(String body) {
+        mockWebServer.enqueue(new MockResponse().setHeader("X-Next-Page", "2")
+            .setBody("[{\"new_path\":\"one.java\",\"diff\":\"+a\"}]"));
+        mockWebServer.enqueue(new MockResponse().setBody(body));
+        DomainException error = assertThrows(DomainException.class, () ->
+            gitLabApiClient.getCommitDiff(mockWebServer.url("").toString(), 1001L, "abc", "token"));
+        assertEquals("GITLAB_DIFF_INCOMPLETE", error.getCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{\"new_path\":\"A.java\",\"diff\":\"\",\"too_large\":true}",
+        "{\"new_path\":\"A.java\",\"diff\":\"\",\"collapsed\":true}",
+        "{\"new_path\":\"A.java\",\"new_file\":true,\"diff\":null}",
+        "{\"new_path\":\"A.java\",\"new_file\":true,\"a_mode\":\"000000\",\"b_mode\":\"100644\",\"diff\":null}"})
+    void validatesSuppressedFilesOnLaterPagesOnlyWhenInScope(String change) {
+        mockWebServer.enqueue(new MockResponse().setHeader("X-Next-Page", "2")
+            .setBody("[{\"new_path\":\"one.py\",\"diff\":\"+a\"}]"));
+        mockWebServer.enqueue(new MockResponse().setBody("[" + change + "]"));
+        List<GitLabChangesPayload.Change> changes = gitLabApiClient.getCommitDiff(
+            mockWebServer.url("").toString(), 1001L, "abc", "token");
+        ChangeReviewFilter filter = new ChangeReviewFilter();
+        assertEquals(1, filter.filterReviewableChanges(changes, "py").size());
+        DomainException error = assertThrows(DomainException.class, () -> filter.filterReviewableChanges(changes, "java"));
+        assertEquals("GITLAB_DIFF_INCOMPLETE", error.getCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1", "3", "not-a-number"})
+    void rejectsLoopsAndSkippedCommitDiffPages(String nextPage) {
+        mockWebServer.enqueue(new MockResponse().setHeader("X-Next-Page", nextPage)
+            .setBody("[{\"new_path\":\"one.java\",\"diff\":\"+a\"}]"));
+        DomainException error = assertThrows(DomainException.class, () ->
+            gitLabApiClient.getCommitDiff(mockWebServer.url("").toString(), 1001L, "abc", "token"));
+        assertEquals("GITLAB_DIFF_INCOMPLETE", error.getCode());
+        assertEquals(1, mockWebServer.getRequestCount());
     }
 
     @Test

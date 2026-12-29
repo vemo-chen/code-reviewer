@@ -1,6 +1,7 @@
 package com.vemo.codereview.review;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -47,6 +48,76 @@ class ReviewBatchAggregatorTest {
 
         assertTrue(output.getRawResponse().getBytes(StandardCharsets.UTF_8).length <= 60000);
         assertTrue(new ObjectMapper().readTree(output.getRawResponse()).toString().contains("truncated"));
+    }
+
+    @Test
+    void shouldNotTreatUnconfirmedClaimsAsRiskAdviceOrRuleDeductions() {
+        ReviewBatchOutput batch = output(1, 87, "CRITICAL", "待确认的风险", 10, 5, 6, "raw");
+        ReviewCommentDraft pending = batch.getSummary().getComments().get(0);
+        pending.setSeverity("CRITICAL");
+        pending.setCategory("项目硬性规范");
+        pending.setEvidenceType("NEEDS_CONFIRMATION");
+
+        ReviewSummary summary = new ReviewBatchAggregator(new ReviewScoreService(), new ObjectMapper())
+            .aggregate(Collections.singletonList(batch)).getSummary();
+
+        assertEquals(1, summary.getComments().size());
+        assertEquals("LOW", summary.getRiskLevel());
+        assertEquals(Integer.valueOf(87), summary.getSuggestedScore());
+        assertEquals(Integer.valueOf(0), summary.getDeductionScore());
+        assertEquals(Integer.valueOf(87), summary.getFinalScore());
+        assertTrue(summary.getBriefSummary().contains("待确认"));
+        assertFalse(summary.getSummary().contains("summary-1"));
+        assertFalse(summary.getAdvice().contains("advice-1"));
+    }
+
+    @Test
+    void shouldUseOnlyConfirmedEvidenceFromMixedBatchAndKeepScoresAndUsage() {
+        ReviewBatchOutput batch = output(1, 91, "CRITICAL", "待确认", 10, 5, 6, "raw");
+        ReviewCommentDraft pending = batch.getSummary().getComments().get(0);
+        pending.setSeverity("CRITICAL");
+        pending.setCategory("项目硬性规范");
+        pending.setEvidenceType("NEEDS_CONFIRMATION");
+        ReviewCommentDraft confirmed = new ReviewCommentDraft();
+        confirmed.setMessage("字段注入违反项目规范");
+        confirmed.setSuggestion("改为构造器注入");
+        confirmed.setCategory("项目硬性规范");
+        confirmed.setSeverity("MEDIUM");
+        confirmed.setEvidenceType("DIFF_ONLY");
+        batch.getSummary().setComments(Arrays.asList(pending, confirmed));
+
+        AggregatedReviewOutput aggregate = new ReviewBatchAggregator(new ReviewScoreService(), new ObjectMapper())
+            .aggregate(Arrays.asList(batch, output(2, 94, "LOW", "另一条", 5, 2, 1, "raw2")));
+        ReviewSummary summary = aggregate.getSummary();
+
+        assertEquals(Integer.valueOf(15), aggregate.getInputTokens());
+        assertEquals(3, summary.getComments().size());
+        assertEquals("MEDIUM", summary.getRiskLevel());
+        assertEquals(Integer.valueOf(91), summary.getSuggestedScore());
+        assertEquals(Integer.valueOf(4), summary.getDeductionScore());
+        assertEquals(Integer.valueOf(87), summary.getFinalScore());
+        assertTrue(summary.getBriefSummary().contains("待确认"));
+        assertTrue(summary.getSummary().contains(confirmed.getMessage()));
+        assertTrue(summary.getAdvice().contains(confirmed.getSuggestion()));
+        assertFalse(summary.getSummary().contains("summary-1"));
+        assertFalse(summary.getAdvice().contains("advice-1"));
+    }
+
+    @Test
+    void shouldPreferConfirmedEvidenceForTheSameCommentInEitherBatchOrder() {
+        ReviewBatchOutput pending = output(1, 90, "CRITICAL", "same", 1, 2, 3, "a");
+        pending.getSummary().getComments().get(0).setEvidenceType("NEEDS_CONFIRMATION");
+        ReviewBatchOutput confirmed = output(2, 91, "MEDIUM", "same", 1, 2, 3, "b");
+        confirmed.getSummary().getComments().get(0).setEvidenceType("DIFF_ONLY");
+        ReviewBatchAggregator aggregator = new ReviewBatchAggregator(new ReviewScoreService(), new ObjectMapper());
+
+        for (AggregatedReviewOutput result : Arrays.asList(aggregator.aggregate(Arrays.asList(pending, confirmed)),
+            aggregator.aggregate(Arrays.asList(confirmed, pending)))) {
+            assertEquals(1, result.getSummary().getComments().size());
+            assertEquals("DIFF_ONLY", result.getSummary().getComments().get(0).getEvidenceType());
+            assertEquals("MEDIUM", result.getSummary().getRiskLevel());
+            assertEquals("summary-2", result.getSummary().getSummary());
+        }
     }
 
     private ReviewBatchOutput output(int index, int score, String risk, String hash,

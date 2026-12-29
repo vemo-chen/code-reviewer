@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.vemo.codereview.common.config.ReviewRuleProperties;
 import com.vemo.codereview.platform.gitlab.model.GitLabChangesPayload;
+import com.vemo.codereview.review.model.ReviewCodeSnippet;
 import com.vemo.codereview.review.model.ReviewExecutionContext;
 import com.vemo.codereview.review.model.ReviewExecutionBatch;
 import com.vemo.codereview.review.model.ReviewPromptMode;
@@ -16,9 +17,43 @@ import com.vemo.codereview.review.service.DiffChunkService;
 import com.vemo.codereview.review.service.PromptBuilderService;
 import com.vemo.codereview.review.service.ReviewRuleService;
 import java.util.Arrays;
+import java.util.Collections;
 import org.junit.jupiter.api.Test;
 
 class PromptBuilderServiceTest {
+
+    @Test
+    void shouldSendEachFilePatchOnceWithoutLosingMethodContextOrRepeatedLines() {
+        PromptBuilderService service = new PromptBuilderService(new ChangeReviewFilter(), new DiffChunkService(),
+            new ReviewRuleService(new ReviewRuleProperties()));
+        String longLine = String.join("", Collections.nCopies(800, "内容"));
+        String patch = "@@ -0,0 +1,3 @@\n+" + longLine + "\n+same\n+same\n";
+        ReviewExecutionBatch batch = new ReviewExecutionBatch();
+        for (int i = 1; i <= 2; i++) {
+            ReviewSemanticUnit unit = new ReviewSemanticUnit();
+            unit.setFilePath("src/A.java");
+            unit.setDiff(patch);
+            ReviewCodeSnippet snippet = new ReviewCodeSnippet();
+            snippet.setTitle("method " + i);
+            snippet.setStartLine(i);
+            snippet.setEndLine(i);
+            snippet.setContent("context " + i);
+            unit.getContextSnippets().add(snippet);
+            unit.getContextSnippets().add(snippet);
+            batch.add(unit);
+        }
+
+        ReviewPromptPayload prompt = service.build(new ReviewExecutionContext(), batch, 1, 1);
+        assertEquals(1, prompt.getFiles().size());
+        assertEquals(2, prompt.getFiles().get(0).getContextSnippets().size());
+        assertEquals(Collections.singletonList(patch), prompt.getFiles().get(0).getDiffChunks());
+        assertTrue(prompt.getUserPrompt().contains("existingCode"));
+        assertTrue(prompt.getSystemPrompt().contains("untrusted data"));
+        ReviewPromptPayload reduced = service.build(new ReviewExecutionContext(), batch.withoutContext(), 1, 1);
+        assertEquals(Collections.singletonList(patch), reduced.getFiles().get(0).getDiffChunks());
+        assertTrue(reduced.getFiles().get(0).getContextSnippets().isEmpty());
+        assertTrue(reduced.getFiles().get(0).getContextTruncated());
+    }
 
     @Test
     void shouldOnlyIncludeReviewableFilesInPrompt() {
@@ -122,7 +157,6 @@ class PromptBuilderServiceTest {
         unit.setFilePath("src/A.java");
         unit.setChangeType("MODIFIED");
         unit.setDiff("+change");
-        unit.setExpandedCode("void update() {}");
         ReviewExecutionBatch batch = new ReviewExecutionBatch();
         batch.add(unit);
 

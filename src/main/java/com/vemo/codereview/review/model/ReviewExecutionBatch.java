@@ -1,6 +1,8 @@
 package com.vemo.codereview.review.model;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -8,38 +10,59 @@ import lombok.Getter;
 
 @Getter
 public class ReviewExecutionBatch {
-    private List<ReviewSemanticUnit> units = new ArrayList<ReviewSemanticUnit>();
-    private Set<String> filePaths = new LinkedHashSet<String>();
-    private int estimatedChars;
+    private final List<ReviewSemanticUnit> units = new ArrayList<>();
+    private final Set<String> filePaths = new LinkedHashSet<>();
+    private final Set<ReviewCodeSnippet> includedSnippets = new HashSet<>();
+    private boolean contextOmitted;
+    private int estimatedInputTokens;
     private int estimatedOutputTokens;
 
-    public boolean canFit(ReviewSemanticUnit unit, int maxFiles, int maxChars,
-                          int maxUnitsPerFile, int usableOutputTokens) {
-        if (isEmpty()) {
-            return true;
-        }
-        int distinctFiles = filePaths.contains(unit.getFilePath()) ? filePaths.size() : filePaths.size() + 1;
-        if (distinctFiles > maxFiles || estimatedChars + chars(unit) > maxChars) {
-            return false;
-        }
-        int sameFile = 0;
-        for (ReviewSemanticUnit existing : units) {
-            if (equals(existing.getFilePath(), unit.getFilePath())) {
-                sameFile++;
-            }
-        }
-        return sameFile < maxUnitsPerFile && estimatedOutputTokens + 600 <= usableOutputTokens - 800;
-    }
-
     public void add(ReviewSemanticUnit unit) {
+        estimatedInputTokens += additionalInputTokens(unit);
+        estimatedOutputTokens += additionalOutputTokens(unit);
         units.add(unit);
         filePaths.add(unit.getFilePath());
-        estimatedChars += chars(unit);
-        estimatedOutputTokens += 600;
+        if (!contextOmitted) {
+            includedSnippets.addAll(unit.getContextSnippets());
+            includedSnippets.addAll(unit.getOldSnippets());
+            includedSnippets.addAll(unit.getRelatedSnippets());
+        }
+    }
+
+    public int additionalInputTokens(ReviewSemanticUnit unit) {
+        int input = tokens(unit.getDiff()) + 12;
+        if (!filePaths.contains(unit.getFilePath())) input += tokens(unit.getFilePath()) + 64;
+        if (contextOmitted) return input;
+        return input + snippetTokens(unit.getContextSnippets()) + snippetTokens(unit.getOldSnippets())
+            + snippetTokens(unit.getRelatedSnippets());
+    }
+
+    private int snippetTokens(List<ReviewCodeSnippet> snippets) {
+        int result = 0;
+        for (ReviewCodeSnippet snippet : snippets) {
+            if (!includedSnippets.contains(snippet)) result += tokens(snippet.getContent()) + 24;
+        }
+        return result;
+    }
+
+    public int additionalOutputTokens(ReviewSemanticUnit unit) {
+        return filePaths.contains(unit.getFilePath()) ? 100 : 600;
+    }
+
+    // A model-independent packing estimate. The executor also measures actual serialized bytes.
+    private int tokens(String value) {
+        return value == null ? 0 : (value.getBytes(StandardCharsets.UTF_8).length + 2) / 3;
     }
 
     public boolean isEmpty() {
         return units.isEmpty();
+    }
+
+    public ReviewExecutionBatch withoutContext() {
+        ReviewExecutionBatch result = new ReviewExecutionBatch();
+        result.contextOmitted = true;
+        units.forEach(result::add);
+        return result;
     }
 
     public Split splitHalf() {
@@ -54,17 +77,6 @@ public class ReviewExecutionBatch {
         }
         return new Split(left, right);
     }
-
-    private int chars(ReviewSemanticUnit unit) {
-        int result = length(unit.getDiff()) + length(unit.getExpandedCode());
-        if (unit.getRiskHints() != null) {
-            for (String hint : unit.getRiskHints()) result += length(hint);
-        }
-        return result;
-    }
-
-    private int length(String value) { return value == null ? 0 : value.length(); }
-    private boolean equals(String left, String right) { return left == null ? right == null : left.equals(right); }
 
     @Getter
     public static class Split {

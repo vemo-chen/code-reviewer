@@ -10,11 +10,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -31,8 +29,7 @@ public class ReviewBatchAggregator {
 
     public AggregatedReviewOutput aggregate(List<ReviewBatchOutput> outputs) {
         ReviewSummary summary = new ReviewSummary();
-        List<ReviewCommentDraft> comments = new ArrayList<ReviewCommentDraft>();
-        Set<String> hashes = new HashSet<String>();
+        Map<String, ReviewCommentDraft> byHash = new LinkedHashMap<>();
         List<String> summaries = new ArrayList<String>();
         List<String> advice = new ArrayList<String>();
         Integer score = null;
@@ -46,16 +43,31 @@ public class ReviewBatchAggregator {
             ReviewSummary current = item.getSummary();
             if (current.getSuggestedScore() != null) score = score == null
                 ? current.getSuggestedScore() : Math.min(score, current.getSuggestedScore());
-            if (rank(current.getRiskLevel()) > rank(risk)) {
-                risk = current.getRiskLevel();
-                brief = current.getBriefSummary();
+            boolean hasPending = current.getComments() != null && current.getComments().stream().anyMatch(this::pending);
+            if (!hasPending) {
+                if (rank(current.getRiskLevel()) > rank(risk)) {
+                    risk = current.getRiskLevel();
+                    brief = current.getBriefSummary();
+                }
+                addDistinct(summaries, current.getSummary());
+                addDistinct(advice, current.getAdvice());
             }
-            addDistinct(summaries, current.getSummary());
-            addDistinct(advice, current.getAdvice());
             if (current.getComments() != null) for (ReviewCommentDraft comment : current.getComments()) {
+                // A batch verdict may mix unverified claims with findings that survived location checks.
+                if (hasPending && !pending(comment)) {
+                    if (rank(comment.getSeverity()) > rank(risk)) {
+                        risk = comment.getSeverity();
+                        brief = comment.getMessage();
+                    }
+                    addDistinct(summaries, comment.getMessage());
+                    addDistinct(advice, comment.getSuggestion());
+                }
                 String hash = StringUtils.hasText(comment.getCommentHash()) ? comment.getCommentHash() : hash(comment);
                 comment.setCommentHash(hash);
-                if (hashes.add(hash)) comments.add(comment);
+                ReviewCommentDraft previous = byHash.get(hash);
+                if (previous == null || (pending(previous) && !pending(comment))) {
+                    byHash.put(hash, comment);
+                }
             }
             if (item.getResponse() != null) {
                 model = item.getResponse().getModel();
@@ -64,7 +76,16 @@ public class ReviewBatchAggregator {
                     outputTokens += value(item.getResponse().getUsage().getCompletionTokens());
                 }
             }
+            input += item.getAdditionalInputTokens();
+            outputTokens += item.getAdditionalOutputTokens();
             latency += item.getLatencyMs();
+        }
+        List<ReviewCommentDraft> comments = new ArrayList<>(byHash.values());
+        long pendingCount = comments.stream().filter(this::pending).count();
+        if (pendingCount > 0) {
+            brief = "明确问题 " + (comments.size() - pendingCount) + " 项，待确认 " + pendingCount
+                + " 项。待确认项不计入风险等级和硬性规则扣分。";
+            summaries.add(0, brief);
         }
         summary.setSuggestedScore(score);
         summary.setRiskLevel(risk);
@@ -84,6 +105,10 @@ public class ReviewBatchAggregator {
         return result;
     }
 
+    private boolean pending(ReviewCommentDraft comment) {
+        return "NEEDS_CONFIRMATION".equalsIgnoreCase(comment.getEvidenceType());
+    }
+
     private String rawTrace(List<ReviewBatchOutput> outputs) {
         List<Map<String, Object>> trace = new ArrayList<Map<String, Object>>();
         for (ReviewBatchOutput output : outputs) {
@@ -91,6 +116,7 @@ public class ReviewBatchAggregator {
             item.put("batchIndex", output.getBatchIndex());
             item.put("content", output.getRawContent());
             item.put("truncated", false);
+            if (!output.getInvestigationTrace().isEmpty()) item.put("investigation", output.getInvestigationTrace());
             trace.add(item);
         }
         String json = write(trace);

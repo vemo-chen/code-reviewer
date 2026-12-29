@@ -6,6 +6,7 @@ import com.vemo.codereview.llm.model.ChatCompletionResponse;
 import com.vemo.codereview.llm.model.LlmRuntimeConfig;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.MediaType;
@@ -47,7 +48,8 @@ public class OpenAiCompatibleClient implements ChatModelClient {
 
             try (Response response = okHttpClient.newCall(httpRequest).execute()) {
                 if (!response.isSuccessful()) {
-                    throw new DomainException("LLM_API_ERROR", buildErrorMessage(response));
+                    String code = isInputLimit(response) ? "LLM_INPUT_TOO_LARGE" : "LLM_API_ERROR";
+                    throw new DomainException(code, "LLM request failed with status " + response.code());
                 }
                 if (response.body() == null) {
                     throw new DomainException("LLM_EMPTY_RESPONSE", "LLM response body is empty");
@@ -59,20 +61,19 @@ public class OpenAiCompatibleClient implements ChatModelClient {
         }
     }
 
-    private String buildErrorMessage(Response response) {
-        StringBuilder builder = new StringBuilder();
-        builder.append("LLM request failed with status ").append(response.code());
+    private boolean isInputLimit(Response response) {
+        if (response.code() == 413) return true;
+        if (response.code() != 400 && response.code() != 422) return false;
+        // The error body may echo source code. Classify a bounded prefix and never propagate the text.
         try {
-            if (response.body() != null) {
-                String errorBody = response.body().string();
-                if (errorBody != null && !errorBody.trim().isEmpty()) {
-                    builder.append(", body=").append(errorBody);
-                }
-            }
-        } catch (IOException ignored) {
-            builder.append(", body=<unavailable>");
+            String body = response.peekBody(4096L).string().toLowerCase(Locale.ROOT);
+            return body.contains("context_length_exceeded") || body.contains("maximum context length")
+                || body.contains("context window exceeded") || body.contains("prompt is too long")
+                || body.contains("input is too long") || body.contains("too many input tokens")
+                || body.contains("requesttoolarge") || body.contains("request body too large");
+        } catch (IOException unavailable) {
+            return false;
         }
-        return builder.toString();
     }
 
     private static OkHttpClient buildClient(LlmRuntimeConfig runtimeConfig) {

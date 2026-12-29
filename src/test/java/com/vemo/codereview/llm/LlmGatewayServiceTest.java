@@ -20,6 +20,34 @@ import java.math.BigDecimal;
 import org.junit.jupiter.api.Test;
 
 class LlmGatewayServiceTest {
+    @Test
+    void stageLimitIsUsedForSizingAndSendingWithoutChangingModelConfiguration() throws Exception {
+        ChatModelClientFactory factory = mock(ChatModelClientFactory.class);
+        ChatModelClient client = mock(ChatModelClient.class);
+        ObjectMapper mapper = new ObjectMapper();
+        LlmGatewayService service = new LlmGatewayService(null, factory, mapper);
+        LlmRuntimeConfig config = new LlmRuntimeConfig();
+        config.setProviderType("OPENAI_COMPATIBLE");
+        config.setMaxTokens(64000);
+        when(factory.getClient(config.getProviderType())).thenReturn(client);
+        ReviewPromptPayload prompt = new ReviewPromptPayload();
+        prompt.setOutputTokenLimit(3072);
+        long bytes = service.requestBodyBytes(config, prompt);
+        service.review(config, prompt);
+        assertEquals(64000, config.getMaxTokens());
+        config.setMaxTokens(512);
+        service.review(config, prompt);
+        prompt.setOutputTokenLimit(null);
+        service.review(config, prompt);
+        org.mockito.ArgumentCaptor<ChatCompletionRequest> requests =
+            org.mockito.ArgumentCaptor.forClass(ChatCompletionRequest.class);
+        verify(client, org.mockito.Mockito.times(3)).chatCompletion(requests.capture(), org.mockito.ArgumentMatchers.same(config));
+        assertEquals(3072, requests.getAllValues().get(0).getMaxTokens());
+        assertEquals(bytes, mapper.writeValueAsBytes(requests.getAllValues().get(0)).length);
+        assertEquals(512, requests.getAllValues().get(1).getMaxTokens());
+        assertEquals(512, requests.getAllValues().get(2).getMaxTokens());
+    }
+
 
     @Test
     void shouldRequestJsonOutputForNonDeepSeekProvider() {

@@ -48,6 +48,8 @@ import com.vemo.codereview.review.service.ReviewSemanticUnitPlanner;
 import com.vemo.codereview.review.service.ReviewBatchPlanner;
 import com.vemo.codereview.review.service.ReviewBatchExecutor;
 import com.vemo.codereview.review.service.ReviewBatchAggregator;
+import com.vemo.codereview.review.service.ReviewRelatedSourceService;
+import com.vemo.codereview.review.service.ReviewInvestigationService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Arrays;
 import java.util.Collections;
@@ -102,6 +104,8 @@ class ProjectScopedReviewFlowTest {
     @Mock private ReviewBatchPlanner reviewBatchPlanner;
     @Mock private ReviewBatchExecutor reviewBatchExecutor;
     @Mock private ReviewBatchAggregator reviewBatchAggregator;
+    @Mock private ReviewRelatedSourceService relatedSources;
+    @Mock private ReviewInvestigationService investigations;
 
     private ReviewTaskWorker reviewTaskWorker;
 
@@ -132,7 +136,9 @@ class ProjectScopedReviewFlowTest {
             reviewSemanticUnitPlanner,
             reviewBatchPlanner,
             reviewBatchExecutor,
-            reviewBatchAggregator
+            reviewBatchAggregator,
+            relatedSources,
+            investigations
         );
     }
 
@@ -304,6 +310,9 @@ class ProjectScopedReviewFlowTest {
         ChatCompletionResponse response = new ChatCompletionResponse();
         response.setModel("deepseek-chat");
         ReviewSummary reviewSummary = buildReviewSummary();
+        reviewSummary.getComments().get(0).setEvidenceType("NEEDS_CONFIRMATION");
+        CodeReviewCommentEntity pending = new CodeReviewCommentEntity();
+        pending.setCommentHash("hash");
         CodeReviewResultEntity resultEntity = buildResultEntity(9005L);
 
         when(reviewTaskStoreMapper.selectById(1L)).thenReturn(task);
@@ -331,7 +340,7 @@ class ProjectScopedReviewFlowTest {
             eq(response),
             any(ReviewExecutionContext.class)))
             .thenReturn(completed(resultEntity));
-        when(reviewCommentStoreMapper.selectList(any())).thenReturn(Collections.<CodeReviewCommentEntity>emptyList());
+        when(reviewCommentStoreMapper.selectList(any())).thenReturn(Collections.singletonList(pending));
         doThrow(new RuntimeException("gitlab timeout")).when(gitLabCommentPublisher).publishMergeRequest(
             "http://gitlab.example.com/group/subgroup/mas-core",
             1001L,

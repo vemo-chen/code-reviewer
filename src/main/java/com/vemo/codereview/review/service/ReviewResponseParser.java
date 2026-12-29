@@ -12,11 +12,10 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.List;
-import lombok.extern.slf4j.Slf4j;
+import java.util.Locale;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
-@Slf4j
 @Service
 public class ReviewResponseParser {
 
@@ -30,7 +29,6 @@ public class ReviewResponseParser {
 
     public ReviewSummary parse(ChatCompletionResponse response) {
         String content = response == null ? null : response.getFirstContent();
-        log.debug("content={}", content);
         if (content == null || content.trim().isEmpty()) {
             throw new DomainException("REVIEW_RESULT_EMPTY", "Model response content is empty");
         }
@@ -52,10 +50,12 @@ public class ReviewResponseParser {
             summary.setAdvice(readText(root, "advice", null));
             summary.setComments(parseComments(root.path("comments")));
             return summary;
+        } catch (DomainException ex) {
+            throw ex;
         } catch (Exception ex) {
             throw new DomainException(
                 "REVIEW_RESULT_PARSE_ERROR",
-                "Failed to parse review result JSON. content=" + abbreviate(content)
+                "Failed to parse review result JSON. Response length: " + content.length()
             );
         }
     }
@@ -68,7 +68,7 @@ public class ReviewResponseParser {
         }
     }
 
-    private boolean isLengthTruncated(ChatCompletionResponse response) {
+    static boolean isLengthTruncated(ChatCompletionResponse response) {
         if (response == null || response.getChoices() == null || response.getChoices().isEmpty()) {
             return false;
         }
@@ -94,17 +94,6 @@ public class ReviewResponseParser {
             return trimmed.substring(jsonStart, jsonEnd + 1);
         }
         return trimmed;
-    }
-
-    private String abbreviate(String content) {
-        if (content == null) {
-            return "";
-        }
-        String normalized = content.replaceAll("\\s+", " ").trim();
-        if (normalized.length() <= 500) {
-            return normalized;
-        }
-        return normalized.substring(0, 500) + "...";
     }
 
     private String repairJsonStringLiterals(String json) {
@@ -171,28 +160,40 @@ public class ReviewResponseParser {
     }
 
     private List<ReviewCommentDraft> parseComments(JsonNode commentsNode) {
-        List<ReviewCommentDraft> comments = new ArrayList<ReviewCommentDraft>();
         if (commentsNode == null || !commentsNode.isArray()) {
-            return comments;
+            throw new DomainException("REVIEW_RESULT_PARSE_ERROR", "Review result must contain a comments array");
         }
 
+        List<ReviewCommentDraft> comments = new ArrayList<ReviewCommentDraft>();
         for (JsonNode commentNode : commentsNode) {
+            if (!commentNode.isObject()) {
+                throw new DomainException("REVIEW_RESULT_PARSE_ERROR", "Each review comment must be an object");
+            }
             ReviewCommentDraft draft = new ReviewCommentDraft();
             draft.setFilePath(readText(commentNode, "filePath", "UNKNOWN"));
-            draft.setLine(commentNode.path("line").isInt() ? commentNode.path("line").asInt() : null);
+            draft.setLine(positiveLine(commentNode.path("line")));
             draft.setSeverity(normalizeSeverity(readText(commentNode, "severity", "MEDIUM")));
             draft.setCategory(normalizeCategory(readText(commentNode, "category", "General")));
             draft.setMessage(readText(commentNode, "message", ""));
             draft.setSuggestion(readText(commentNode, "suggestion", null));
+            JsonNode existingCode = commentNode.get("existingCode");
+            if (existingCode != null && !existingCode.isNull()) {
+                // Preserve indentation. Invalid excerpts must not enable the legacy line-only fallback.
+                draft.setExistingCode(existingCode.isTextual() ? existingCode.textValue() : "");
+            }
             draft.setSuggestedCode(readText(commentNode, "suggestedCode", null));
-            draft.setCodeStartLine(commentNode.path("codeStartLine").isInt() ? commentNode.path("codeStartLine").asInt() : null);
-            draft.setCodeEndLine(commentNode.path("codeEndLine").isInt() ? commentNode.path("codeEndLine").asInt() : null);
-            draft.setEvidenceType(normalizeEvidenceType(readText(commentNode, "evidenceType", "DIFF_ONLY")));
+            draft.setCodeStartLine(positiveLine(commentNode.path("codeStartLine")));
+            draft.setCodeEndLine(positiveLine(commentNode.path("codeEndLine")));
+            draft.setEvidenceType(normalizeEvidenceType(commentNode.path("evidenceType"), draft.getLine()));
             draft.setConfidence(normalizeConfidence(readText(commentNode, "confidence", "MEDIUM")));
             draft.setCommentHash(buildCommentHash(draft));
             comments.add(draft);
         }
         return comments;
+    }
+
+    private Integer positiveLine(JsonNode field) {
+        return field.isInt() && field.intValue() > 0 ? field.intValue() : null;
     }
 
     private String readText(JsonNode node, String fieldName, String defaultValue) {
@@ -231,8 +232,15 @@ public class ReviewResponseParser {
         return normalizeEnum(value, "LOW", "MEDIUM", "HIGH", "CRITICAL");
     }
 
-    private String normalizeEvidenceType(String value) {
-        return normalizeEnum(value, "DIFF_ONLY", "DIFF_WITH_CONTEXT", "NEEDS_CONFIRMATION");
+    private String normalizeEvidenceType(JsonNode field, Integer line) {
+        if (line == null) {
+            return "NEEDS_CONFIRMATION";
+        }
+        if (field.isMissingNode() || field.isNull()) {
+            return "DIFF_ONLY";
+        }
+        String value = field.asText().trim().toUpperCase(Locale.ROOT);
+        return "DIFF_ONLY".equals(value) || "DIFF_WITH_CONTEXT".equals(value) ? value : "NEEDS_CONFIRMATION";
     }
 
     private String normalizeConfidence(String value) {
@@ -244,7 +252,7 @@ public class ReviewResponseParser {
             return "General";
         }
         String normalized = value.trim();
-        String upper = normalized.toUpperCase();
+        String upper = normalized.toUpperCase(Locale.ROOT);
         if ("CORRECTNESS".equals(upper) || "FUNCTIONALITY".equals(upper)) {
             return "Correctness";
         }
@@ -257,7 +265,8 @@ public class ReviewResponseParser {
         if ("PERFORMANCE".equals(upper)) {
             return "Performance";
         }
-        if ("PROJECT_HARD_RULE".equals(upper) || "HARD_RULE".equals(upper) || "HARD_RULES".equals(upper)) {
+        if ("PROJECT_HARD_RULE".equals(upper) || "PROJECT HARD RULE".equals(upper)
+            || "HARD_RULE".equals(upper) || "HARD_RULES".equals(upper)) {
             return "Project hard rule";
         }
         if ("GENERAL".equals(upper) || "OTHER".equals(upper)) {
@@ -270,7 +279,7 @@ public class ReviewResponseParser {
         if (value == null) {
             return "MEDIUM";
         }
-        String normalized = value.trim().toUpperCase();
+        String normalized = value.trim().toUpperCase(Locale.ROOT);
         for (String item : allowed) {
             if (item.equals(normalized)) {
                 return normalized;
@@ -279,7 +288,7 @@ public class ReviewResponseParser {
         return "MEDIUM";
     }
 
-    private String buildCommentHash(ReviewCommentDraft draft) {
+    static String buildCommentHash(ReviewCommentDraft draft) {
         String raw = new StringBuilder()
             .append(draft.getFilePath()).append('|')
             .append(draft.getLine()).append('|')

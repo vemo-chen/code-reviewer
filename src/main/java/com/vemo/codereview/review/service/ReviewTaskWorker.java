@@ -27,6 +27,7 @@ import com.vemo.codereview.review.model.ReviewExecutionContext;
 import com.vemo.codereview.review.model.ReviewFixStatus;
 import com.vemo.codereview.review.model.ReviewPromptPayload;
 import com.vemo.codereview.review.model.ReviewSummary;
+import com.vemo.codereview.review.model.ReviewCommentDraft;
 import com.vemo.codereview.review.model.ReviewSemanticUnit;
 import com.vemo.codereview.review.model.ReviewExecutionBatch;
 import com.vemo.codereview.review.model.ReviewBatchOutput;
@@ -38,6 +39,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.Objects;
 import java.util.List;
 import java.util.Collections;
@@ -82,6 +86,8 @@ public class ReviewTaskWorker {
     private final ReviewBatchPlanner reviewBatchPlanner;
     private final ReviewBatchExecutor reviewBatchExecutor;
     private final ReviewBatchAggregator reviewBatchAggregator;
+    private final ReviewRelatedSourceService relatedSources;
+    private final ReviewInvestigationService investigations;
 
     public ReviewExecutionContext process(Long taskId) {
         return process(taskId, true, UUID.randomUUID().toString());
@@ -161,11 +167,13 @@ public class ReviewTaskWorker {
                 task.getId(), context.getTargetType(), elapsedMs(contextStartNs), elapsedMs(workerStartNs));
             LlmRuntimeConfig runtimeConfig = llmConfigResolverService.resolve(task.getProjectId());
             CodeReviewResultEntity persistedResult;
+            ReviewSummary completedSummary;
             if (runtimeConfig == null) {
                 ReviewPromptPayload reviewPrompt = promptBuilderService.build(context);
                 ChatCompletionResponse llmResponse = llmGatewayService.review(task.getProjectId(), reviewPrompt);
                 ReviewSummary reviewSummary = reviewResultParser.parse(llmResponse);
                 reviewScoreService.applyScores(reviewSummary);
+                completedSummary = reviewSummary;
                 if ("MR_REVIEW".equals(task.getTaskType())) {
                     MrReviewCompletion completion = reviewResultPersistenceService.completeMrReview(
                         task.getId(), expectedMrHeadSha, executionToken, "openai-compatible",
@@ -188,17 +196,25 @@ public class ReviewTaskWorker {
                     markEventProcessedAfterCompletion = true;
                 }
             } else {
-                List<ReviewSemanticUnit> units = reviewSemanticUnitPlanner.plan(context,
-                    projectConfig == null || !Boolean.FALSE.equals(projectConfig.getReviewContextEnabled()));
-                List<ReviewExecutionBatch> batches = reviewBatchPlanner.plan(units, runtimeConfig.getMaxTokens());
+                boolean contextEnabled = projectConfig != null && !Boolean.FALSE.equals(projectConfig.getReviewContextEnabled());
+                List<ReviewSemanticUnit> units = reviewSemanticUnitPlanner.plan(context, contextEnabled);
+                if (contextEnabled) {
+                    relatedSources.attach(context, units, gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
+                }
+                ReviewInvestigationService.Session session = investigations.open(context, contextEnabled,
+                    gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
+                Integer outputLimit = runtimeConfig.getMaxTokens();
+                List<ReviewExecutionBatch> batches = reviewBatchPlanner.plan(units,
+                    session == null ? outputLimit : session.reviewOutputLimit(outputLimit));
                 AggregatedReviewOutput aggregate;
                 if (batches.isEmpty()) {
                     aggregate = emptyAggregate(runtimeConfig);
                 } else {
                     List<ReviewBatchOutput> outputs = reviewBatchExecutor.execute(
-                        task.getId(), task.getProjectId(), context, batches, runtimeConfig);
+                        task.getId(), task.getProjectId(), context, batches, runtimeConfig, session);
                     aggregate = reviewBatchAggregator.aggregate(outputs);
                 }
+                completedSummary = aggregate.getSummary();
                 if ("MR_REVIEW".equals(task.getTaskType())) {
                     MrReviewCompletion completion = reviewResultPersistenceService.completeMrReview(
                         task.getId(), expectedMrHeadSha, executionToken, aggregate, context);
@@ -242,7 +258,8 @@ public class ReviewTaskWorker {
                 markWeComPending(persistedResult);
                 try {
                     weComNotificationService.notifyReviewResult(
-                        task.getProjectId(), buildNotificationMetadata(task, context, projectConfig), persistedResult, comments,
+                        task.getProjectId(), buildNotificationMetadata(task, context, projectConfig), persistedResult,
+                        confirmedComments(completedSummary, comments),
                         projectConfig.getWecomWebhookUrl());
                     markWeComSuccess(persistedResult);
                 } catch (RuntimeException ex) {
@@ -595,6 +612,16 @@ public class ReviewTaskWorker {
                                       CodeReviewEventEntity startingEvent) {
         return snapshot != null && Boolean.TRUE.equals(snapshot.getWecomNotifyEnabled())
             && ReviewOutputPolicy.canNotifyWeCom(snapshot, currentOwner(task, startingEvent));
+    }
+
+    private List<CodeReviewCommentEntity> confirmedComments(ReviewSummary summary, List<CodeReviewCommentEntity> comments) {
+        if (summary == null || summary.getComments() == null || comments == null) return comments;
+        Set<String> pending = new HashSet<>();
+        for (ReviewCommentDraft draft : summary.getComments()) {
+            if ("NEEDS_CONFIRMATION".equalsIgnoreCase(draft.getEvidenceType())) pending.add(draft.getCommentHash());
+        }
+        if (pending.isEmpty()) return comments;
+        return comments.stream().filter(comment -> !pending.contains(comment.getCommentHash())).collect(Collectors.toList());
     }
 
     private void markWeComPending(CodeReviewResultEntity result) {
