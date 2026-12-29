@@ -13,6 +13,35 @@ import org.junit.jupiter.api.Test;
 
 class ReviewRepositoryHeadSourceTest {
     @Test
+    void pairedBaseCanUseOneReservedSlotWhileKeepingTheLastOneForRecheck() {
+        String head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        String base = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        ReviewExecutionContext context = new ReviewExecutionContext();
+        context.setSourceRef(head);
+        context.setTargetRef(base);
+        context.setSupportedFileExtensions("java");
+        AtomicInteger reads = new AtomicInteger();
+        ReviewRepositoryQueries.Source source = new ReviewRepositoryQueries.Source() {
+            public List<String> paths(String ref) {
+                return Arrays.asList("A.java", "B.java", "C.java", "D.java", "E.java", "F.java", "G.java");
+            }
+            public String read(String path, String ref) {
+                reads.incrementAndGet();
+                return path;
+            }
+        };
+        ReviewRepositoryQueries queries = new ReviewRepositoryQueries(context, new ChangeReviewFilter(), source, 4096, 8);
+        queries.reserveForVerification();
+        for (String path : queries.headPaths()) queries.readHeadSource(path);
+        assertEquals(6, reads.get());
+        assertEquals("A.java", queries.readBaseSource("A.java", base));
+        assertNull(queries.readBaseSource("B.java", base));
+        assertEquals("G.java", queries.verificationSource("G.java", false));
+        assertNull(queries.verificationSource("B.java", true));
+        assertEquals(8, reads.get());
+    }
+
+    @Test
     void localAnalyzerSharesPinnedIndexCacheAndLimitsWithInvestigation() {
         String head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         AtomicInteger reads = new AtomicInteger();

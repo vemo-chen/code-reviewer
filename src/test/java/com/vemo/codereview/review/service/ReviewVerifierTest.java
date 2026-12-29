@@ -14,13 +14,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class ReviewVerifierTest {
     private static final String HEAD = "1111111111111111111111111111111111111111";
     private static final String BASE = "2222222222222222222222222222222222222222";
@@ -95,6 +99,168 @@ class ReviewVerifierTest {
             .put("reason", "新返回值为 null，调用端直接解引用").put("countercheck", "实际调用零参重载且无非空保护")
             .put("line", line).put("quote", quote);
         return result;
+    }
+
+    @Test
+    void asksOnlyAboutAbsentIdsWithoutSharingPriorOpinionsOrRescoringTheBatch() throws Exception {
+        summary.setSuggestedScore(63);
+        for (int i = 2; i <= 5; i++) add("UNCERTAIN", "root" + i);
+        summary.getComments().get(2).setMessage("already reviewed");
+        summary.getComments().get(4).setMappingStatus("LINKED");
+        summary.getComments().get(4).setOldLine(7);
+        first.putArray("verdicts").addObject().put("id", 3).put("decision", "REFUTE").put("reason", "private reason");
+        ReviewVerifier.Recovery pass = verifier.missing(prompt, summary, first);
+        assertNotNull(pass);
+        assertEquals(new LinkedHashSet<>(Arrays.asList(1, 2, 4, 5)), pass.ids());
+        assertSame(prompt.getFiles(), pass.prompt().getFiles());
+        String request = pass.prompt().getUserPrompt();
+        assertTrue(request.contains("Team rules"));
+        assertFalse(request.contains("already reviewed") || request.contains("private")
+            || request.contains("hidden suggestion") || request.contains("suggestedScore"));
+        JsonNode claims = mapper.readTree(request.substring(request.indexOf("Hypotheses:\n") + "Hypotheses:\n".length()));
+        assertEquals(4, claims.size());
+        assertEquals(4, claims.get(2).path("id").intValue());
+        assertEquals(7, claims.get(3).path("oldLine").intValue());
+        ObjectNode response = mapper.createObjectNode().put("suggestedScore", 100);
+        for (int id : Arrays.asList(5, 4, 1, 2)) {
+            response.withArray("verdicts").addObject().put("id", id).put("decision", id == 2 ? "REFUTE" : "CONFIRM")
+                .put("reason", "private rationale");
+        }
+        JsonNode merged = verifier.merge(pass, response, trace);
+        assertEquals(1, first.get("verdicts").size());
+        assertEquals(86, first.path("suggestedScore").intValue());
+        assertFalse(merged.has("suggestedScore"));
+        assertNull(verifier.missing(prompt, summary, merged));
+        verifier.apply(summary, merged, trace);
+        assertEquals(63, summary.getSuggestedScore());
+        assertEquals(3, summary.getComments().size());
+        assertTrue(trace.containsAll(Arrays.asList("C1 CONFIRM", "C2 REFUTE", "C3 REFUTE", "C4 CONFIRM", "C5 CONFIRM")));
+        assertFalse(trace.toString().contains("private"));
+        assertTrue(reads.isEmpty());
+    }
+
+    @Test
+    void neverReopensAnExistingIdOrAcceptsAmbiguousReplyNumbering() {
+        add("CONFIRM", "first").put("reason", "");
+        add("REFUTE", "invalid");
+        ((ObjectNode) first.at("/verdicts/2")).put("id", 1);
+        ReviewVerifier.Recovery pass = verifier.missing(prompt, summary, first);
+        assertEquals(Collections.singleton(3), pass.ids());
+        assertFalse(pass.prompt().getUserPrompt().contains("\"id\":1"));
+        assertSame(first, verifier.merge(pass, null, trace));
+        assertSame(first, verifier.merge(pass, mapper.createObjectNode(), trace));
+        ObjectNode response = mapper.createObjectNode();
+        ObjectNode row = response.putArray("verdicts").addObject().put("decision", "CONFIRM").put("reason", "reason");
+        for (ObjectNode invalid : Arrays.asList(row.deepCopy().put("id", 1), row.deepCopy().put("id", 3),
+                row.deepCopy().put("id", "3"), row.deepCopy().put("id", 4))) {
+            response.putArray("verdicts").add(row.deepCopy().put("id", 3)).add(invalid);
+            assertSame(first, verifier.merge(pass, response, trace));
+        }
+        row.put("id", 3);
+        for (ObjectNode invalid : Arrays.asList(row.deepCopy().put("decision", "YES"), row.deepCopy().put("reason", " "),
+                row.deepCopy().put("reason", 12))) {
+            response.putArray("verdicts").add(invalid);
+            assertSame(first, verifier.merge(pass, response, trace));
+        }
+        response.putArray("verdicts").add(row);
+        summary.getComments().get(2).setEvidenceType("NEEDS_CONFIRMATION");
+        verifier.apply(summary, verifier.merge(pass, response, trace), trace);
+        assertTrue(trace.containsAll(Arrays.asList("C1 UNCERTAIN", "C2 UNCERTAIN", "C3 UNCERTAIN")));
+    }
+
+    @Test
+    void trustsNeitherAnUnparseableFirstReplyNorAnUnverifiedRecoveryDelta() {
+        assertNull(verifier.missing(prompt, summary, null));
+        assertNull(verifier.missing(prompt, summary, mapper.createObjectNode()));
+        ((ObjectNode) first.at("/verdicts/0")).put("decision", "REFUTE");
+        add("UNCERTAIN", "second");
+        first.withArray("verdicts").remove(1);
+        ReviewBaselineEvidence baseline = new ReviewBaselineEvidence();
+        baseline.collect(queries, prompt.getFiles(), summary.getComments());
+        ReviewVerifier.Recovery pass = verifier.missing(prompt, summary, first);
+        ObjectNode response = mapper.createObjectNode();
+        response.putArray("verdicts").addObject().put("id", 2).put("decision", "CONFIRM").put("reason", "缺少基线证据");
+        JsonNode merged = verifier.merge(pass, response, trace);
+        baseline.check(merged, trace);
+        verifier.apply(summary, merged, trace);
+        assertTrue(trace.contains("BASE_DETAIL C2 CONFIRM MISSING_DELTA"));
+        assertEquals("NEEDS_CONFIRMATION", summary.getComments().get(0).getEvidenceType());
+        assertEquals("CONFIRM", response.at("/verdicts/0/decision").asText());
+    }
+
+    @Test
+    void acceptsConciseSpecificCounterchecksOnlyAlongsideAnExactCitation() {
+        ReviewVerifier.FollowUp pass = follow();
+        ObjectNode response = second("CONFIRM", 4, "query.load().toString();");
+        ObjectNode row = (ObjectNode) response.at("/verdicts/0");
+        row.put("countercheck", "未判空");
+        assertEquals("CONFIRM", verifier.resolve(pass, response, trace).at("/verdicts/0/decision").asText());
+        row.put("line", 3);
+        assertEquals(first, verifier.resolve(pass, response, trace));
+        row.put("line", 4);
+        for (String invalid : Arrays.asList(" ", "……", "x", "好", "已核实", "没有反证", "同上。", "NEW", "GUARD",
+                row.path("quote").asText(), row.path("reason").asText() + "。")) {
+            row.put("countercheck", invalid);
+            assertEquals(first, verifier.resolve(pass, response, trace), invalid);
+        }
+    }
+
+    @Test
+    void onlyAnIndependentlyCitedBaselineComparisonCanSubstituteForARepeatedNewCode() {
+        ReviewBaselineEvidence baseline = new ReviewBaselineEvidence();
+        baseline.collect(queries, prompt.getFiles(), summary.getComments());
+        ((ObjectNode) first.at("/verdicts/0")).put("decision", "CONFIRM");
+        baseline.check(first, trace);
+        ReviewVerifier.FollowUp pass = verifier.followUp(prompt, summary, first, queries, trace, baseline);
+        assertTrue(trace.contains("BASE_RECHECK C1"));
+        String quote = "return new Object();";
+        ObjectNode response = second("CONFIRM", 3, quote);
+        ObjectNode row = (ObjectNode) response.at("/verdicts/0");
+        row.put("counterCode", "NEW").put("countercheck", "NEW");
+        assertEquals(first, verifier.resolve(pass, response, trace));
+        ObjectNode delta = row.putObject("delta").put("kind", "REGRESSION").put("input", "load()")
+            .put("before", "非空实例").put("after", "null").put("baseLine", 3);
+        row.put("quote", "return somethingElse();");
+        assertEquals(first, verifier.resolve(pass, response, trace));
+        row.put("quote", quote);
+        for (ObjectNode invalid : Arrays.asList(delta.deepCopy().put("baseLine", 4), delta.deepCopy().put("input", ""),
+                delta.deepCopy().put("before", "null"))) {
+            row.set("delta", invalid);
+            assertEquals(first, verifier.resolve(pass, response, trace));
+        }
+        row.set("delta", delta);
+        baseline.check(response, trace, true);
+        JsonNode result = verifier.resolve(pass, response, trace);
+        assertEquals("CONFIRM", result.at("/verdicts/0/decision").asText());
+        assertTrue(trace.contains("RECHECK_DETAIL C1 DELTA_COUNTERCHECK"));
+        assertFalse(result.has("suggestedScore"));
+    }
+
+    @Test
+    void canDisableRecoveryAndClaimFocusIndependently() {
+        String key = "review.experiment.recovery";
+        String focus = "review.experiment.claimFocus";
+        String saved = System.setProperty(key, "false");
+        String priorFocus = System.setProperty(focus, "false");
+        try {
+            add("UNCERTAIN", "another");
+            first.withArray("verdicts").remove(1);
+            assertNull(verifier.missing(prompt, summary, first));
+            ReviewVerifier.FollowUp pass = follow();
+            ObjectNode response = second("CONFIRM", 4, "query.load().toString();");
+            ((ObjectNode) response.at("/verdicts/0")).put("countercheck", "未判空");
+            assertEquals(first, verifier.resolve(pass, response, trace));
+            String original = verifier.prepare(prompt, summary).getSystemPrompt();
+            System.setProperty(focus, "true");
+            assertNotEquals(original, verifier.prepare(prompt, summary).getSystemPrompt());
+            assertNotEquals(pass.prompt().getSystemPrompt(), follow().prompt().getSystemPrompt());
+            assertNull(verifier.missing(prompt, summary, first));
+        } finally {
+            if (saved == null) System.clearProperty(key);
+            else System.setProperty(key, saved);
+            if (priorFocus == null) System.clearProperty(focus);
+            else System.setProperty(focus, priorFocus);
+        }
     }
 
     @Test

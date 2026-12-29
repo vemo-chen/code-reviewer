@@ -101,6 +101,23 @@ class ReviewEventSimulatorTest {
 
     @Test
     void boundedSelectionLeavesRoomForActualConsumersAmongTestDoubles() {
+        ReviewPathEvidence evidence = collectRoute();
+        assertTrue(evidence.canReview(new ArrayList<>()));
+    }
+
+    @Test
+    void samplesRemainAvailableToVerifierWhenNoTargetSurvivesBatchFiltering() {
+        List<String> log = new ArrayList<>();
+        assertFalse(new ReviewPathEvidence().canReview(log));
+        assertTrue(log.isEmpty());
+        ReviewPathEvidence evidence = collectRoute();
+        evidence.targets.clear();
+        assertFalse(evidence.canReview(log));
+        assertEquals(Collections.singletonList("PATH_NO_TARGET"), log);
+        assertTrue(evidence.text().contains("RetryService.java"));
+    }
+
+    private ReviewPathEvidence collectRoute() {
         String head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         ReviewExecutionContext context = new ReviewExecutionContext();
         context.setSourceRef(head);
@@ -131,6 +148,7 @@ class ReviewEventSimulatorTest {
         assertTrue(evidence.text().contains("A→B") && evidence.text().contains("B→A"), evidence.text());
         assertTrue(evidence.text().contains("RetryService.java"));
         assertEquals(Collections.singletonList(file), evidence.targets);
+        return evidence;
     }
 
     @Test

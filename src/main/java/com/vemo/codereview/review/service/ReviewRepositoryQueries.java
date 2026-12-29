@@ -161,7 +161,8 @@ public final class ReviewRepositoryQueries {
         }
         if (callers && !evidence.full()) {
             ReviewJavaCallerTrace callersInScope = new ReviewJavaCallerTrace(scanned);
-            for (ReviewJavaCallerTrace.Hit hit : callersInScope.find(owner, term, trace, MAX_HITS)) {
+            List<String> headDiff = "HEAD".equals(side) ? target.getDiffChunks() : null;
+            for (ReviewJavaCallerTrace.Hit hit : callersInScope.find(owner, term, trace, MAX_HITS, headDiff)) {
                 String[] lines = scanned.get(hit.path).split("\\r?\\n", -1);
                 if (!evidence.addCaller(hit, lines)) break;
                 if (evidence.full()) {
@@ -191,8 +192,21 @@ public final class ReviewRepositoryQueries {
         return paths == null ? Collections.emptyList() : paths;
     }
 
+    synchronized List<String> basePaths() {
+        if (!pinned(head) || !resolveBase() || !pinned(base) || head.equalsIgnoreCase(base)) return Collections.emptyList();
+        List<String> paths = indexedPaths(base);
+        return paths == null ? Collections.emptyList() : paths;
+    }
+
     synchronized String readHeadSource(String path) {
         return sourceText(path, head, false);
+    }
+
+    synchronized String readBaseSource(String path, String expectedRef) {
+        if (!allowed(path) || !pinned(head) || !resolveBase() || head.equalsIgnoreCase(base)
+                || (expectedRef != null && !expectedRef.equalsIgnoreCase(base))) return null;
+        // A paired verdict may use the verification reserve, leaving a slot for a missing caller.
+        return sourceText(path, base, reserved > 1 && cache.size() >= maxReads - reserved);
     }
 
     static String sanitizeLine(String row) {

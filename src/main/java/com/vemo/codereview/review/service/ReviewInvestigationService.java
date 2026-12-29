@@ -13,6 +13,7 @@ import com.vemo.codereview.review.model.ReviewPromptPayload;
 import com.vemo.codereview.review.model.ReviewSummary;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
 import lombok.RequiredArgsConstructor;
@@ -47,7 +48,9 @@ public class ReviewInvestigationService {
         + "Look for guards and pre-existing behavior. Do not infer missing changes outside the visible scope. "
         + "Omit speculative, style-only and test-only suggestions unless team rules require them. "
         + "Check the exact entry, receiver, overload and branch. Do not claim a runtime regression "
-        + "from an unused helper or combine mutually exclusive paths. Keep findings brief.";
+        + "from an unused helper or combine mutually exclusive paths. Follow actual arguments through forwarding "
+        + "methods before asserting a new failure. Distinguish an old failure moved to a different line from "
+        + "a new reachable outcome. Keep findings brief.";
     private final AppProperties properties;
     private final ChangeReviewFilter filter;
     private final GitLabReviewTargetService repository;
@@ -123,11 +126,16 @@ public class ReviewInvestigationService {
                 paths.trace(output.getInvestigationTrace());
             }
             String samples = paths.text();
-            boolean policyPass = paths.hasBypasses() && (!paths.hasEvents() || extraCalls >= 4);
-            int pathCalls = (paths.hasEvents() ? 1 : 0) + (policyPass ? 1 : 0);
+            boolean targeted = paths.canReview(output.getInvestigationTrace());
+            boolean eventPass = targeted && paths.hasEvents();
+            boolean policyPass = targeted && paths.hasBypasses() && (!eventPass || extraCalls >= 4);
+            int pathCalls = (eventPass ? 1 : 0) + (policyPass ? 1 : 0);
             int reserve = (gap ? 2 : 1) + pathCalls;
             int rounds = investigate ? Math.min(2, Math.max(0, extraCalls - reserve)) : 0;
             String evidence = "";
+            String data = "";
+            String valueEvidence = "";
+            List<ReviewValueAnchor> valueAnchors = Collections.emptyList();
             if (investigate) {
                 if (!flow.isEmpty()) {
                     evidence = "\n" + flow;
@@ -138,36 +146,72 @@ public class ReviewInvestigationService {
                     evidence += "\n" + calls;
                     output.getInvestigationTrace().add("OUTBOUND_EVIDENCE");
                 }
+                String entries = new ReviewEntryEvidence(queries).collect(prompt.getFiles());
+                if (!entries.isEmpty()) {
+                    evidence += "\n" + entries;
+                    output.getInvestigationTrace().add("ENTRY_EVIDENCE");
+                }
+                ReviewDataFlowEvidence dataFlow = new ReviewDataFlowEvidence(queries);
+                data = dataFlow.collect(prompt.getFiles());
+                valueEvidence = dataFlow.valueEvidence();
+                if (!valueEvidence.isEmpty()) valueAnchors = dataFlow.valueAnchors();
+                if (!data.isEmpty()) {
+                    data = "\n" + data;
+                    output.getInvestigationTrace().add("DATA_FLOW");
+                }
             }
-            ChatCompletionResponse first = investigate(prompt, send, "REVIEW", rounds, output, evidence);
+            ChatCompletionResponse first = investigate(prompt, send, "REVIEW", rounds, output, evidence + data, investigate);
             ReviewSummary summary = responseParser.parse(first);
-            locator.validate(summary, prompt);
+            ReviewCandidateTrace trace = new ReviewCandidateTrace(summary, prompt);
+            locator.validate(summary, prompt, investigate, trace);
+            trace.record(output.getInvestigationTrace(), "REVIEW", summary, summary, 0);
             output.setResponse(first);
             output.setRawContent(first.getFirstContent());
             if (gap) {
                 ReviewOmissionPass pass = new ReviewOmissionPass();
-                inspectOmissions(pass.prepare(prompt), summary, send, output, evidence, "GAP", pathCalls);
-                if (paths.hasEvents()) {
+                inspectOmissions(pass.prepare(prompt), summary, send, output, evidence + data + valueEvidence, "GAP", pathCalls, valueAnchors);
+                if (eventPass) {
                     inspectOmissions(pass.preparePaths(prompt, paths, false), summary, send, output,
-                        evidence + samples, "PATH", 0);
+                        evidence + samples, "PATH", 0, Collections.emptyList());
                 }
                 if (policyPass) {
                     inspectOmissions(pass.preparePaths(prompt, paths, true), summary, send, output,
-                        evidence + paths.policyText(), "POLICY", 0);
+                        evidence + paths.policyText(), "POLICY", 0, Collections.emptyList());
                 }
             }
             if (summary.getComments() != null && !summary.getComments().isEmpty()) {
+                String verifiedValue = "";
+                if (ReviewExperiment.evidenceAnchor() && valueAnchors.size() == 1) {
+                    ReviewValueAnchor value = valueAnchors.get(0);
+                    if (summary.getComments().stream().anyMatch(value::relevant)) verifiedValue = value.verificationEvidence();
+                }
                 ReviewVerifier verifier = new ReviewVerifier(mapper);
                 ReviewPromptPayload independent = verifier.prepare(prompt, summary);
+                ReviewBaselineEvidence baseline = new ReviewBaselineEvidence();
                 JsonNode verdicts = null;
                 try {
                     if (extraCalls <= 0) {
                         output.getInvestigationTrace().add("VERIFY_BUDGET_LIMIT");
                     } else {
+                        if (investigate) {
+                            baseline.collect(queries, prompt.getFiles(), summary.getComments());
+                            ReviewCandidateTrace.links(output.getInvestigationTrace(), summary);
+                        }
+                        if (baseline.size() > 0) output.getInvestigationTrace().add("BASE_COMPARISON " + baseline.size());
                         int verificationRounds = Math.min(extraCalls - 1, Math.min(1, rounds));
-                        ChatCompletionResponse second = investigate(independent, send, "VERIFY", verificationRounds, output, evidence + samples);
+                        ChatCompletionResponse second = investigate(independent, send, "VERIFY", verificationRounds,
+                            output, evidence + data + verifiedValue + samples + baseline.instructions(), investigate);
                         account(output, second);
                         verdicts = json(second);
+                        ReviewCandidateTrace.verdicts(output.getInvestigationTrace(), "VERIFY", verdicts);
+                        if (investigate && extraCalls > 0) {
+                            ReviewVerifier.Recovery missing = verifier.missing(prompt, summary, verdicts);
+                            if (missing != null) {
+                                verdicts = recover(verifier, missing, send, output, verdicts,
+                                    evidence + data + verifiedValue + samples + baseline.instructions(missing.ids(), false));
+                            }
+                        }
+                        baseline.check(verdicts, output.getInvestigationTrace());
                     }
                 } catch (DomainException failure) {
                     // A verifier failure must never turn a candidate into a confirmed issue.
@@ -176,11 +220,15 @@ public class ReviewInvestigationService {
                 if (verdicts != null && investigate && extraCalls > 0) {
                     try {
                         ReviewVerifier.FollowUp check = verifier.followUp(prompt, summary, verdicts, queries,
-                            output.getInvestigationTrace());
+                            output.getInvestigationTrace(), baseline);
                         if (check != null) {
-                            ChatCompletionResponse reply = investigate(check.prompt(), send, "RECHECK", 0, output, "");
+                            ChatCompletionResponse reply = investigate(check.prompt(), send, "RECHECK", 0, output,
+                                baseline.instructions(check.ids()), false);
                             account(output, reply);
-                            verdicts = verifier.resolve(check, json(reply), output.getInvestigationTrace());
+                            JsonNode decisions = json(reply);
+                            ReviewCandidateTrace.verdicts(output.getInvestigationTrace(), "RECHECK", decisions);
+                            baseline.check(decisions, output.getInvestigationTrace(), true);
+                            verdicts = verifier.resolve(check, decisions, output.getInvestigationTrace());
                         }
                     } catch (DomainException unavailable) {
                         output.getInvestigationTrace().add("RECHECK_UNAVAILABLE");
@@ -192,10 +240,25 @@ public class ReviewInvestigationService {
             return output;
         }
 
+        private JsonNode recover(ReviewVerifier verifier, ReviewVerifier.Recovery missing,
+                                 Function<ReviewPromptPayload, ChatCompletionResponse> send, ReviewBatchOutput output,
+                                 JsonNode first, String evidence) {
+            try {
+                ChatCompletionResponse reply = investigate(missing.prompt(), send, "RECOVER", 0, output, evidence, true);
+                account(output, reply);
+                JsonNode rows = json(reply);
+                ReviewCandidateTrace.verdicts(output.getInvestigationTrace(), "RECOVER", rows);
+                return verifier.merge(missing, rows, output.getInvestigationTrace());
+            } catch (DomainException unavailable) {
+                output.getInvestigationTrace().add("RECOVER_UNAVAILABLE");
+                return first;
+            }
+        }
+
         private void inspectOmissions(ReviewPromptPayload prompt, ReviewSummary summary,
                                       Function<ReviewPromptPayload, ChatCompletionResponse> send,
                                       ReviewBatchOutput output, String evidence, String phase,
-                                      int reservedPathCalls) {
+                                      int reservedPathCalls, List<ReviewValueAnchor> valueAnchors) {
             // Preserve one call even when the first review returned no hypotheses.
             if (extraCalls < 2) {
                 output.getInvestigationTrace().add(phase + "_BUDGET_LIMIT");
@@ -203,11 +266,19 @@ public class ReviewInvestigationService {
             }
             try {
                 int rounds = "GAP".equals(phase) && extraCalls >= 3 + reservedPathCalls ? 1 : 0;
-                ChatCompletionResponse response = investigate(prompt, send, phase, rounds, output, evidence);
+                ChatCompletionResponse response = investigate(prompt, send, phase, rounds, output, evidence, true);
                 account(output, response);
                 ReviewSummary additional = responseParser.parse(response);
-                locator.validate(additional, prompt);
+                ReviewCandidateTrace trace = new ReviewCandidateTrace(additional, prompt);
+                try {
+                    locator.validate(additional, prompt, true, trace, valueAnchors);
+                } catch (DomainException rejected) {
+                    trace.rejected(output.getInvestigationTrace(), phase);
+                    throw rejected;
+                }
+                int before = summary.getComments().size();
                 int added = new ReviewOmissionPass().merge(summary, additional);
+                trace.record(output.getInvestigationTrace(), phase, additional, summary, before);
                 output.getInvestigationTrace().add(phase + "_ADDED " + added);
             } catch (DomainException failure) {
                 output.getInvestigationTrace().add(phase + "_UNAVAILABLE");
@@ -216,19 +287,27 @@ public class ReviewInvestigationService {
 
         private ChatCompletionResponse investigate(ReviewPromptPayload prompt,
                 Function<ReviewPromptPayload, ChatCompletionResponse> send, String phase, int rounds,
-                ReviewBatchOutput output, String evidence) {
+                ReviewBatchOutput output, String evidence, boolean allowDeletions) {
             StringBuilder results = new StringBuilder();
             for (int round = 0; ; round++) {
                 ReviewPromptPayload turn = new ReviewPromptPayload();
                 boolean planning = round == 0 && rounds > 0 && "REVIEW".equals(phase);
                 turn.setOutputTokenLimit(limitFor(planning ? "PLAN" : phase));
-                turn.setFiles(locator.numberedFiles(planning ? planFiles(prompt) : prompt.getFiles()));
+                boolean deletionView = allowDeletions && !planning
+                    && (!ReviewExperiment.cleanReview() || "GAP".equals(phase));
+                turn.setFiles(locator.numberedFiles(planning ? planFiles(prompt) : prompt.getFiles(), deletionView));
                 String system = planning ? PLANNER : prompt.getSystemPrompt();
                 if (round < rounds) {
                     if (!planning) system += "\nIf essential evidence is still missing, request up to 3 queries instead of the final JSON.";
                     system += QUERY_PROTOCOL;
                 }
-                turn.setSystemPrompt("RECHECK".equals(phase) ? system : system + NUMBERING);
+                if (!"RECHECK".equals(phase)) {
+                    system += NUMBERING;
+                    if (deletionView && !"VERIFY".equals(phase) && !"RECOVER".equals(phase)) {
+                        system += ReviewCommentLocator.deletionInstructions(turn.getFiles());
+                    }
+                }
+                turn.setSystemPrompt(system);
                 String task = planning ? prompt.getReviewBackground() : prompt.getUserPrompt();
                 if (!planning && "REVIEW".equals(phase)) task += REVIEW_FOCUS;
                 turn.setUserPrompt((task == null ? "" : task) + (planning ? "" : evidence) + (round < rounds ? fileIndex(prompt) : "") + results
@@ -289,6 +368,7 @@ public class ReviewInvestigationService {
             case "GAP": return limits.getOmission();
             case "PATH":
             case "POLICY": return limits.getPath();
+            case "RECOVER":
             case "VERIFY": return limits.getVerify();
             case "RECHECK": return limits.getRecheck();
             default: throw new IllegalArgumentException("Unknown review phase " + phase);

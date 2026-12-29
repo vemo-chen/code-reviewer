@@ -101,7 +101,7 @@ public class ReviewBatchAggregator {
         result.setInputTokens(input);
         result.setOutputTokens(outputTokens);
         result.setLatencyMs(latency);
-        result.setRawResponse(rawTrace(outputs));
+        result.setRawResponse(rawTrace(outputs, byHash));
         return result;
     }
 
@@ -109,34 +109,68 @@ public class ReviewBatchAggregator {
         return "NEEDS_CONFIRMATION".equalsIgnoreCase(comment.getEvidenceType());
     }
 
-    private String rawTrace(List<ReviewBatchOutput> outputs) {
+    private String rawTrace(List<ReviewBatchOutput> outputs, Map<String, ReviewCommentDraft> retained) {
         List<Map<String, Object>> trace = new ArrayList<Map<String, Object>>();
         for (ReviewBatchOutput output : outputs) {
             Map<String, Object> item = new LinkedHashMap<String, Object>();
             item.put("batchIndex", output.getBatchIndex());
-            item.put("content", output.getRawContent());
+            item.put("content", output.getRawContent() == null ? "" : output.getRawContent());
             item.put("truncated", false);
-            if (!output.getInvestigationTrace().isEmpty()) item.put("investigation", output.getInvestigationTrace());
+            if (!output.getInvestigationTrace().isEmpty()) {
+                List<String> events = new ArrayList<>(output.getInvestigationTrace());
+                if (output.getSummary().getComments() != null) {
+                    for (ReviewCommentDraft candidate : output.getSummary().getComments()) {
+                        if (candidate.getInvestigationId() == null) continue;
+                        boolean kept = retained.get(candidate.getCommentHash()) == candidate;
+                        String status = !kept ? "DUPLICATE" : pending(candidate) ? "PENDING" : "RETAINED";
+                        events.add("AGGREGATE C" + candidate.getInvestigationId() + " " + status);
+                    }
+                }
+                item.put("investigation", events);
+            }
             trace.add(item);
         }
+        int limit = RAW_LIMIT / Math.max(1, trace.size());
         String json = write(trace);
         while (json.getBytes(StandardCharsets.UTF_8).length > RAW_LIMIT) {
-            Map<String, Object> largest = null;
-            int largestBytes = 0;
-            for (Map<String, Object> item : trace) {
-                String content = String.valueOf(item.get("content"));
-                int bytes = content.getBytes(StandardCharsets.UTF_8).length;
-                if (bytes > largestBytes) { largest = item; largestBytes = bytes; }
+            // Trim all large contents in one pass before sacrificing any diagnostic events.
+            if (limit >= 0) {
+                boolean hasContent = false;
+                for (Map<String, Object> item : trace) {
+                    String content = (String) item.get("content");
+                    hasContent |= !content.isEmpty();
+                    if (content.codePointCount(0, content.length()) <= limit) continue;
+                    item.put("content", content.substring(0, content.offsetByCodePoints(0, limit)));
+                    item.put("truncated", true);
+                }
+                limit = !hasContent || limit == 0 ? -1 : limit / 2;
+            } else {
+                trimEvents(trace);
             }
-            if (largest == null || largestBytes == 0) break;
-            String content = String.valueOf(largest.get("content"));
-            int codePoints = content.codePointCount(0, content.length());
-            int keep = Math.max(0, codePoints - Math.max(1, codePoints / 4));
-            largest.put("content", content.substring(0, content.offsetByCodePoints(0, keep)));
-            largest.put("truncated", true);
             json = write(trace);
         }
         return json;
+    }
+
+    private void trimEvents(List<Map<String, Object>> trace) {
+        boolean reduced = false;
+        for (Map<String, Object> item : trace) {
+            if (!item.containsKey("investigation")) continue;
+            List<?> events = (List<?>) item.get("investigation");
+            if (events.size() == 1 && events.contains("TRACE_TRUNCATED")) continue;
+            int slice = events.size() / 4;
+            List<Object> compact = new ArrayList<>(events.subList(0, slice));
+            compact.add("TRACE_TRUNCATED");
+            compact.addAll(events.subList(events.size() - slice, events.size()));
+            item.put("investigation", compact);
+            item.put("truncated", true);
+            reduced = true;
+        }
+        if (!reduced) {
+            // Batch metadata alone exceeds the limit. Retain a prefix and mark the last record.
+            trace.subList(trace.size() / 2, trace.size()).clear();
+            trace.get(trace.size() - 1).put("truncated", true);
+        }
     }
 
     private String write(Object value) {

@@ -172,6 +172,11 @@ public class ReviewResponseParser {
             ReviewCommentDraft draft = new ReviewCommentDraft();
             draft.setFilePath(readText(commentNode, "filePath", "UNKNOWN"));
             draft.setLine(positiveLine(commentNode.path("line")));
+            draft.setMalformedLine(commentNode.hasNonNull("line") && draft.getLine() == null);
+            if (ReviewExperiment.deletionMapping() && commentNode.hasNonNull("oldLine")) {
+                draft.setOldLine(positiveLine(commentNode.path("oldLine")));
+                if (draft.getOldLine() == null) draft.setMappingStatus("INVALID_OLD");
+            }
             draft.setSeverity(normalizeSeverity(readText(commentNode, "severity", "MEDIUM")));
             draft.setCategory(normalizeCategory(readText(commentNode, "category", "General")));
             draft.setMessage(readText(commentNode, "message", ""));

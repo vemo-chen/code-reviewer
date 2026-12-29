@@ -2,9 +2,12 @@ package com.vemo.codereview.review.service;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.AccessLevel;
@@ -93,6 +96,60 @@ public class DiffHunkParser {
     public boolean isMalformed(String diff) {
         List<Hunk> hunks = parseHunks(diff);
         return hunks.isEmpty() || hunks.stream().anyMatch(hunk -> !hunk.isComplete());
+    }
+
+    /** Source evidence needs complete, non-overlapping coordinates on a single revision pair. */
+    List<Hunk> evidenceHunks(List<String> chunks) {
+        if (chunks == null) return Collections.emptyList();
+        int remaining = 256 * 1024;
+        List<Hunk> result = new ArrayList<>();
+        for (String chunk : chunks) {
+            if (chunk == null || chunk.length() > remaining || chunk.startsWith("# commit ")
+                    || chunk.contains("\n# commit ")) return Collections.emptyList();
+            remaining -= chunk.length();
+            List<Hunk> parsed = parseHunks(chunk);
+            if (parsed.isEmpty() || parsed.stream().anyMatch(h -> !h.isComplete())
+                    || (!result.isEmpty() && !parsed.get(0).follows(result.get(result.size() - 1)))) {
+                return Collections.emptyList();
+            }
+            result.addAll(parsed);
+        }
+        return result;
+    }
+
+    /** A deletion maps to a replacement span, never to surviving context or an inferred offset. */
+    Map<Integer, List<Integer>> replacements(List<String> chunks, Predicate<String> eligible) {
+        Map<Integer, List<Integer>> result = new LinkedHashMap<>();
+        for (Hunk hunk : evidenceHunks(chunks)) {
+            List<Line> lines = hunk.getLines();
+            for (int i = 0; i < lines.size();) {
+                if (lines.get(i).kind != Kind.DELETED) {
+                    i++;
+                    continue;
+                }
+                int start = i;
+                while (i < lines.size() && lines.get(i).kind == Kind.DELETED) i++;
+                int end = i;
+                List<Integer> additions = new ArrayList<>();
+                while (i < lines.size() && lines.get(i).kind == Kind.ADDED) additions.add(lines.get(i++).newLine);
+                List<Integer> span = Collections.unmodifiableList(additions);
+                for (int j = start; j < end; j++) {
+                    Line deleted = lines.get(j);
+                    if (eligible.test(deleted.content)) result.put(deleted.oldLine, span);
+                }
+            }
+        }
+        return result;
+    }
+
+    Map<Integer, String> evidenceAdditions(List<String> chunks) {
+        Map<Integer, String> additions = new LinkedHashMap<>();
+        for (Hunk hunk : evidenceHunks(chunks)) {
+            for (Line row : hunk.getLines()) {
+                if (row.getKind() == Kind.ADDED) additions.put(row.getNewLine(), row.getContent());
+            }
+        }
+        return additions;
     }
 
     // Slice the source rather than reassembling it so mixed line endings and EOF markers survive batching.

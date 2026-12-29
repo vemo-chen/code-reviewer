@@ -11,6 +11,7 @@ import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.SimpleName;
 import com.vemo.codereview.review.model.ReviewCommentDraft;
 import com.vemo.codereview.review.model.ReviewPromptPayload.PromptFilePayload;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -113,6 +114,63 @@ final class ReviewVerificationEvidence {
         return new Packet(delta, site, kind, target, supplement, other.lines, start, end);
     }
 
+    // A new callee has no baseline of its own. Only borrow a changed, uniquely resolved
+    // call site from this batch. The new callee remains the location of the claim.
+    Entry changedCaller(List<PromptFilePayload> files, ReviewCommentDraft claim) {
+        String path = claim.getFilePath();
+        String owner = simpleName(path);
+        List<PromptFilePayload> candidates = new ArrayList<>();
+        for (PromptFilePayload file : files) {
+            if (file == null || file.getFilePath() == null || file.getDiffChunks() == null
+                    || path.equals(file.getFilePath()) || !file.getFilePath().endsWith(".java")) continue;
+            if (diffs.evidenceAdditions(file.getDiffChunks()).values().stream()
+                    .anyMatch(s -> s.contains(owner + "."))) candidates.add(file);
+        }
+        if (candidates.isEmpty() || candidates.size() > 3) return null;
+        Source head = source(path, false);
+        if (head == null) return null;
+        MethodDeclaration target = head.enclosing(claim.getLine());
+        if (target == null || !target.isStatic() || !target.getBody().isPresent()
+                || head.declaration(owner, target.getNameAsString(), -1) != target) return null;
+        String selector = owner + "." + target.getNameAsString() + "(";
+        Entry match = null;
+        for (PromptFilePayload file : candidates) {
+            Map<Integer, String> additions = diffs.evidenceAdditions(file.getDiffChunks());
+            for (Map.Entry<Integer, String> row : additions.entrySet()) {
+                if (!row.getValue().contains(selector)) continue;
+                if (match != null) return null;
+                Source other = source(file.getFilePath(), false);
+                if (other == null || !importsOwner(head, other, owner)) return null;
+                int line = row.getKey();
+                MethodDeclaration method = other.enclosing(line);
+                if (method == null || directCaller(head, target, other, method) != line) return null;
+                match = new Entry(file, line, target);
+            }
+        }
+        return match;
+    }
+
+    private boolean importsOwner(Source head, Source caller, String owner) {
+        String pkg = head.unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
+        String other = caller.unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
+        return pkg.equals(other) || caller.unit.getImports().stream().anyMatch(i -> !i.isAsterisk()
+            && !i.isStatic() && i.getNameAsString().equals(pkg + "." + owner));
+    }
+
+    @RequiredArgsConstructor
+    static final class Entry {
+        final PromptFilePayload file;
+        final int line;
+        final MethodDeclaration target;
+    }
+
+    MethodDeclaration changedMethod(PromptFilePayload file, int line) {
+        Source head = source(file.getFilePath(), false);
+        if (head == null || line < 1 || line > head.lines.length || patch(file, line, head.lines[line - 1]) == null)
+            return null;
+        return head.enclosing(line);
+    }
+
     private int focusLine(MethodDeclaration declaration, String focus) {
         if (!NAME.matcher(focus).matches()) return -1;
         int found = -1;
@@ -129,8 +187,10 @@ final class ReviewVerificationEvidence {
         if (changed == null || head.declaration(simpleName(head.path), changed.getNameAsString(),
                 changed.getParameters().size()) != changed) return -1;
         if (!(entry.getParentNode().orElse(null) instanceof TypeDeclaration)) return -1;
-        ReviewControlFlowAnalyzer.Methods methods = new ReviewControlFlowAnalyzer.Methods(
-            (TypeDeclaration<?>) entry.getParentNode().get());
+        TypeDeclaration<?> type = (TypeDeclaration<?>) entry.getParentNode().get();
+        // A known public entry may occur after the class-wide traversal budget.
+        ReviewControlFlowAnalyzer.Methods methods = ReviewExperiment.baselineChain() && entry.isPublic()
+            ? ReviewControlFlowAnalyzer.Methods.forEntry(type, entry) : new ReviewControlFlowAnalyzer.Methods(type);
         List<MethodCallExpr> calls = methods.calls.get(entry);
         if (calls == null || calls.isEmpty()) return -1;
         Map<String, String> scope = new LinkedHashMap<>();
@@ -246,7 +306,7 @@ final class ReviewVerificationEvidence {
     }
 
     @RequiredArgsConstructor
-    static final class Packet {
+    static final class Packet implements ReviewVerifier.Supplement {
         private final String delta;
         private final String site;
         private final String kind;
@@ -256,14 +316,17 @@ final class ReviewVerificationEvidence {
         private final int first;
         private final int last;
 
-        void describe(ObjectNode out, ReviewCommentDraft claim) {
+        @Override
+        public void describe(ObjectNode out, ReviewCommentDraft claim) {
             out.put("file", claim.getFilePath()).put("line", claim.getLine()).put("claim", claim.getMessage())
                 .put("patch", delta).put("headExcerpt", site).put("kind", kind)
                 .put("supplementFile", target).put("side", "BASE".equals(kind) ? "BASE" : "HEAD")
                 .put("supplement", supplement);
+            if ("LINKED".equals(claim.getMappingStatus())) out.put("oldLine", claim.getOldLine());
         }
 
-        boolean supports(JsonNode verdict) {
+        @Override
+        public boolean supports(JsonNode verdict) {
             if (!verdict.path("line").isInt() || !verdict.path("quote").isTextual()) return false;
             int line = verdict.get("line").intValue();
             if (line < first || line > last) return false;

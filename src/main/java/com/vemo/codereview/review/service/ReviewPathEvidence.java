@@ -37,6 +37,12 @@ final class ReviewPathEvidence {
         return paths.length() > 0;
     }
 
+    boolean canReview(List<String> log) {
+        if (!ReviewExperiment.pathTargets() || !targets.isEmpty()) return true;
+        if (hasEvents() || hasBypasses()) log.add("PATH_NO_TARGET");
+        return false;
+    }
+
     String text() {
         return render(events);
     }

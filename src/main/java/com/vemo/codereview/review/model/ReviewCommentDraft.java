@@ -1,5 +1,6 @@
 package com.vemo.codereview.review.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Getter;
 import lombok.Setter;
 @Getter
@@ -8,6 +9,15 @@ public class ReviewCommentDraft {
 
     private String filePath;
     private Integer line;
+    // Review-only coordinates. Publication and snapshots always use the verified new side.
+    @JsonIgnore
+    private Integer oldLine;
+    @JsonIgnore
+    private boolean malformedLine;
+    @JsonIgnore
+    private String mappingStatus;
+    @JsonIgnore
+    private Integer investigationId;
     private String severity;
     private String category;
     private String message;

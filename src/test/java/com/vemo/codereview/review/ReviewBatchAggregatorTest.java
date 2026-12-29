@@ -51,6 +51,36 @@ class ReviewBatchAggregatorTest {
     }
 
     @Test
+    void limitsDiagnosticsEvenWhenContentIsEmptyWithoutChangingInput() throws Exception {
+        ReviewBatchOutput batch = output(1, 92, "LOW", "same", 1, 2, 3, "");
+        batch.getInvestigationTrace().addAll(Collections.nCopies(3000, "VERDICT VERIFY C1 CONFIRM"));
+        ReviewBatchAggregator aggregator = new ReviewBatchAggregator(new ReviewScoreService(), new ObjectMapper());
+        String raw = aggregator.aggregate(Collections.singletonList(batch)).getRawResponse();
+        assertTrue(raw.getBytes(StandardCharsets.UTF_8).length <= 60000);
+        assertTrue(new ObjectMapper().readTree(raw).get(0).get("truncated").asBoolean());
+        assertTrue(raw.contains("TRACE_TRUNCATED"));
+        assertEquals(3000, batch.getInvestigationTrace().size());
+    }
+
+    @Test
+    void attributesCrossBatchDuplicatesAfterChoosingTheFinalWinner() {
+        ReviewBatchOutput pending = output(1, 90, "HIGH", "same", 0, 0, 1, "");
+        ReviewBatchOutput winner = output(2, 90, "HIGH", "same", 0, 0, 1, "");
+        pending.getSummary().getComments().get(0).setEvidenceType("NEEDS_CONFIRMATION");
+        pending.getSummary().getComments().get(0).setInvestigationId(3);
+        winner.getSummary().getComments().get(0).setInvestigationId(1);
+        pending.getInvestigationTrace().add("C3 UNCERTAIN");
+        winner.getInvestigationTrace().add("C1 CONFIRM");
+        ReviewBatchAggregator aggregator = new ReviewBatchAggregator(new ReviewScoreService(), new ObjectMapper());
+        for (AggregatedReviewOutput result : Arrays.asList(aggregator.aggregate(Arrays.asList(pending, winner)),
+            aggregator.aggregate(Arrays.asList(winner, pending)))) {
+            assertTrue(result.getRawResponse().contains("AGGREGATE C3 DUPLICATE"));
+            assertTrue(result.getRawResponse().contains("AGGREGATE C1 RETAINED"));
+        }
+        assertEquals(1, pending.getInvestigationTrace().size());
+    }
+
+    @Test
     void shouldNotTreatUnconfirmedClaimsAsRiskAdviceOrRuleDeductions() {
         ReviewBatchOutput batch = output(1, 87, "CRITICAL", "待确认的风险", 10, 5, 6, "raw");
         ReviewCommentDraft pending = batch.getSummary().getComments().get(0);

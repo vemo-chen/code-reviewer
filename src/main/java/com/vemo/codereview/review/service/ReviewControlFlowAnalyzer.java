@@ -148,9 +148,17 @@ final class ReviewControlFlowAnalyzer {
         }
 
         private Methods(TypeDeclaration<?> owner, Scan scan) {
+            this(owner, scan, owner.getMethods());
+        }
+
+        static Methods forEntry(TypeDeclaration<?> owner, MethodDeclaration entry) {
+            return new Methods(owner, new Scan(new TreeSet<>()), Collections.singletonList(entry));
+        }
+
+        private Methods(TypeDeclaration<?> owner, Scan scan, List<MethodDeclaration> methods) {
             this.owner = owner;
             Deque<MethodDeclaration> pending = new ArrayDeque<>();
-            for (MethodDeclaration method : owner.getMethods()) {
+            for (MethodDeclaration method : methods) {
                 if (scan.remaining <= 0 || paths.size() >= 128) break;
                 if (!method.getBody().isPresent()) continue;
                 List<Path> traces = scan.walk(method.getBody().get(), new Path(), 0);

@@ -20,6 +20,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.regex.Pattern;
 
 /** A bounded reverse walk over the files already authorized and read for a single query. */
@@ -29,6 +30,7 @@ final class ReviewJavaCallerTrace {
     private final Map<String, CompilationUnit> units = new HashMap<>();
     private final Set<String> visited = new HashSet<>();
     private final List<Hit> results = new ArrayList<>();
+    private final Set<Integer> changedArities = new HashSet<>();
 
     ReviewJavaCallerTrace(Map<String, String> sources) {
         this.sources = sources;
@@ -49,11 +51,33 @@ final class ReviewJavaCallerTrace {
     }
 
     List<Hit> find(String owner, String term, boolean trace, int limit) {
+        return find(owner, term, trace, limit, null);
+    }
+
+    List<Hit> find(String owner, String term, boolean trace, int limit, List<String> headDiff) {
         CompilationUnit target = unit(owner);
         TypeDeclaration<?> type = target == null ? null : target.getTypes().stream()
             .filter(t -> t.getNameAsString().equals(simpleName(owner))).findFirst().orElse(null);
+        if (type != null && headDiff != null && type.getMethodsByName(term).size() > 1) {
+            preferChangedOverloads(type, term, sources.get(owner), headDiff);
+        }
         walk(type, simpleName(owner), term, null, 1, trace ? 3 : 1, limit);
         return results;
+    }
+
+    private void preferChangedOverloads(TypeDeclaration<?> type, String term, String source, List<String> chunks) {
+        String[] rows = source.split("\\r?\\n", -1);
+        Set<Integer> arities = new HashSet<>();
+        Map<Integer, String> additions = new DiffHunkParser().evidenceAdditions(chunks);
+        for (Map.Entry<Integer, String> row : additions.entrySet()) {
+            int line = row.getKey();
+            if (line > rows.length || !rows[line - 1].equals(row.getValue())) return;
+            for (MethodDeclaration method : type.getMethodsByName(term)) {
+                if (method.getRange().isPresent() && method.getBegin().get().line <= line
+                        && method.getEnd().get().line >= line) arities.add(method.getParameters().size());
+            }
+        }
+        changedArities.addAll(arities);
     }
 
     private void walk(TypeDeclaration<?> type, String className, String name, MethodDeclaration expected,
@@ -80,9 +104,13 @@ final class ReviewJavaCallerTrace {
                 if (expected != null && !accepts(expected, call.getArguments().size())) continue;
 
                 int matching = 0;
+                MethodDeclaration declaration = null;
                 if (type != null) {
                     for (MethodDeclaration method : type.getMethodsByName(name)) {
-                        if (accepts(method, call.getArguments().size())) matching++;
+                        if (accepts(method, call.getArguments().size())) {
+                            declaration = method;
+                            matching++;
+                        }
                     }
                     if (matching == 0 && !type.getMethodsByName(name).isEmpty()) continue;
                 }
@@ -95,6 +123,7 @@ final class ReviewJavaCallerTrace {
                     : rank == 1 ? "ambiguous overload" : "inferred";
                 String hint = "Java caller " + callerName + " at " + line + ", hop " + hop + ": "
                     + origin + " -> " + symbol + " (" + confidence + ")";
+                if (rank == 0 && matching == 1) hint += literalArguments(declaration, call);
                 int start = line - 4;
                 int end = line + 4;
                 if (caller != null && caller.getRange().isPresent()) {
@@ -108,6 +137,7 @@ final class ReviewJavaCallerTrace {
                     }
                 }
                 Hit hit = new Hit(path, start, end, line, hint, rank);
+                hit.preferred = hop == 1 && matching == 1 && changedArities.contains(declaration.getParameters().size());
                 if (rank == 0 && caller != null && matching == 1) {
                     hit.type = enclosing;
                     hit.method = caller;
@@ -115,7 +145,7 @@ final class ReviewJavaCallerTrace {
                 candidates.add(hit);
             }
         }
-        candidates.sort(Comparator.comparingInt(hit -> hit.rank));
+        candidates.sort(Comparator.comparingInt((Hit hit) -> hit.rank).thenComparing(hit -> !hit.preferred));
         for (Hit hit : candidates) {
             if (results.size() >= limit) return;
             results.add(hit);
@@ -124,6 +154,21 @@ final class ReviewJavaCallerTrace {
                     hop + 1, maxHops, limit);
             }
         }
+    }
+
+    private String literalArguments(MethodDeclaration declaration, MethodCallExpr call) {
+        StringJoiner values = new StringJoiner(", ");
+        for (int i = 0; i < Math.min(declaration.getParameters().size(), 8); i++) {
+            if (declaration.getParameter(i).isVarArgs()) break;
+            Expression arg = call.getArgument(i);
+            if (!arg.isBooleanLiteralExpr() && !arg.isNullLiteralExpr() && !arg.isIntegerLiteralExpr()) continue;
+            String name = declaration.getParameter(i).getNameAsString();
+            if (name.length() > 36 || name.matches("(?i).*(password|passwd|token|secret|key|credential|auth).*")) continue;
+            String value = arg.isIntegerLiteralExpr() ? arg.asIntegerLiteralExpr().getValue()
+                : arg.isNullLiteralExpr() ? "null" : Boolean.toString(arg.asBooleanLiteralExpr().getValue());
+            if (value.matches("0|[1-9][0-9]{0,2}|true|false|null")) values.add(name + "=" + value);
+        }
+        return values.length() == 0 ? "" : " [observed arguments: " + values + "]";
     }
 
     private boolean matchesType(CompilationUnit cu, String receiver, String className, TypeDeclaration<?> type) {
@@ -214,6 +259,7 @@ final class ReviewJavaCallerTrace {
         final int line;
         final String hint;
         final int rank;
+        private boolean preferred;
         private TypeDeclaration<?> type;
         private MethodDeclaration method;
 

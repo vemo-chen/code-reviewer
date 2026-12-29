@@ -89,6 +89,34 @@ class ReviewJavaCallerTraceTest {
     }
 
     @Test
+    void prioritizesActualArgumentsOfChangedOverloadWithinTheExistingHitCap() {
+        files.put(TARGET, "class OrderService {\n void save() {}\n void save(int first, int count) {\n"
+            + "  for (int i = first; i < count; i++) {}\n }\n}");
+        files.put(API, "class OrderController { OrderService service;\n void submit() {\n"
+            + "  service.save(); service.save(); service.save(); service.save();\n"
+            + "  service.save(0, 5);\n }\n}");
+        target.setDiffChunks(Collections.singletonList("@@ -4 +4 @@\n-  work();\n+  for (int i = first; i < count; i++) {}\n"));
+        execute(session(HEAD, 8), trace());
+        List<ReviewCodeSnippet> snippets = target.getRelatedSnippets();
+        assertEquals(4, snippets.size());
+        assertTrue(snippets.get(0).getTitle().contains("first=0"), snippets.get(0).getTitle());
+        assertTrue(snippets.get(0).getTitle().contains("count=5"));
+        assertEquals(2, reads.get());
+    }
+
+    @Test
+    void doesNotInferArgumentValuesForAmbiguousReceiversOrLiteralSecrets() {
+        files.put(TARGET, "class OrderService { void save(String text, int size) {} }");
+        files.put(API, "class OrderController { OrderService store; void submit() {\n"
+            + "  store.save(\"synthetic\", 2);\n  unresolved.save(\"unknown\", 6);\n} }");
+        execute(session(HEAD, 8), trace());
+        List<ReviewCodeSnippet> snippets = target.getRelatedSnippets();
+        assertTrue(snippets.get(0).getTitle().contains("size=2"));
+        assertFalse(snippets.get(0).getTitle().contains("synthetic"));
+        assertFalse(snippets.get(1).getTitle().contains("size=6"));
+    }
+
+    @Test
     void doesNotPropagateAmbiguousOverloadsOrUnresolvedReceivers() {
         files.put(TARGET, "class OrderService { void save(String s) {} void save(int i) {} }");
         files.put(API, "class OrderController { OrderService store; void submit() { store.save(1); } }");

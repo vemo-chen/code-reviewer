@@ -312,6 +312,53 @@ class ReviewInvestigationServiceTest {
     }
 
     @Test
+    void distinguishesOmittedAndRejectedHintsWithoutLoggingUntrustedInput() {
+        properties.getReviewContext().setMaxExtraModelCalls(0);
+        String drafts = "{\"comments\":[{\"filePath\":\"A.java\",\"line\":\"sentinel\",\"message\":\"private\"},"
+            + "{\"filePath\":\"A.java\",\"line\":null,\"message\":\"private\"}]}";
+        ReviewBatchOutput result = service.open(context, true, source).review(prompt, true, turn -> reply(drafts));
+        String trace = result.getInvestigationTrace().toString();
+        assertTrue(trace.contains("C1 OLD 0 RAW 0 NEW 0 INVALID_LINE INPUT_PENDING FILE 1"));
+        assertTrue(trace.contains("C2 OLD 0 RAW 0 NEW 0 MISSING INPUT_PENDING FILE 1"));
+        assertFalse(trace.contains("sentinel"));
+        assertFalse(trace.contains("private"));
+        assertFalse(trace.contains("A.java"));
+    }
+
+    @Test
+    void tracksDroppedAndRefutedCandidatesWithoutRetainingTheirText() throws Exception {
+        properties.getReviewContext().setOmissionReviewEnabled(true);
+        properties.getReviewContext().setMaxExtraModelCalls(2);
+        AtomicInteger calls = new AtomicInteger();
+        ReviewBatchOutput output = service.open(context, true, source).review(prompt, true, turn -> {
+            switch (calls.incrementAndGet()) {
+                case 1: return reply(DRAFT);
+                case 2: return reply(DRAFT.replace("}]}", "},{\"filePath\":\"A.java\",\"line\":77,"
+                    + "\"message\":\"sensitive-other\"}]}"));
+                default: return reply("{\"verdicts\":[{\"id\":2,\"decision\":\"CONFIRM\",\"reason\":\"sensitive-check\"},"
+                    + "{\"id\":1,\"decision\":\"REFUTE\",\"reason\":\"sensitive-refutation\"}]}");
+            }
+        });
+        String log = output.getInvestigationTrace().toString();
+        assertTrue(log.contains("SOURCE REVIEW 1 C1 OLD 0 RAW 1 NEW 1"));
+        assertTrue(log.contains("SOURCE GAP 1 DUPLICATE"));
+        assertTrue(log.contains("SOURCE GAP 2 C2 OLD 0 RAW 77 NEW 0"));
+        assertTrue(log.contains("VERDICT VERIFY C2 CONFIRM"));
+        assertTrue(log.contains("VERDICT VERIFY C1 REFUTE"));
+        assertTrue(log.contains("C1 REFUTE"));
+        assertTrue(log.contains("C2 UNCERTAIN"));
+        assertFalse(log.contains("sensitive"));
+        assertFalse(log.contains("A.java"));
+        assertFalse(log.contains("订单"));
+        assertFalse(log.contains("sentinel"));
+        String raw = new ReviewBatchAggregator(new ReviewScoreService(), mapper)
+            .aggregate(Collections.singletonList(output)).getRawResponse();
+        assertTrue(raw.contains("AGGREGATE C2 PENDING"));
+        assertFalse(raw.contains("AGGREGATE C1"));
+        assertFalse(mapper.writeValueAsString(output.getSummary()).contains("investigationId"));
+    }
+
+    @Test
     void failedOrOutOfScopePassCannotEraseOrConfirmTheFirstReview() {
         properties.getReviewContext().setOmissionReviewEnabled(true);
         properties.getReviewContext().setMaxExtraModelCalls(2);
@@ -322,6 +369,7 @@ class ReviewInvestigationServiceTest {
             return reply("{\"verdicts\":[]}");
         });
         assertTrue(result.getInvestigationTrace().contains("GAP_UNAVAILABLE"));
+        assertTrue(result.getInvestigationTrace().contains("SOURCE GAP 1 INVALID_BATCH RAW 1"));
         assertEquals(3, turns.get());
         assertEquals(1, result.getSummary().getComments().size());
         assertEquals("NEEDS_CONFIRMATION", result.getSummary().getComments().get(0).getEvidenceType());
@@ -524,6 +572,36 @@ class ReviewInvestigationServiceTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pairedVerdictUsesSameInputEvidenceWithoutAnExtraModelTurn(boolean supported) {
+        String base = "2222222222222222222222222222222222222222";
+        context.setTargetRef(base);
+        properties.getReviewContext().setMaxExtraModelCalls(1);
+        when(source.paths(HEAD)).thenReturn(Collections.singletonList("A.java"));
+        when(source.paths(base)).thenReturn(Collections.singletonList("A.java"));
+        when(source.read("A.java", HEAD)).thenReturn("class A {\n Object loadOrder() {\n  return null;\n }\n}");
+        when(source.read("A.java", base)).thenReturn("class A {\n Object loadOrder() {\n  return new Object();\n }\n}");
+        prompt.getFiles().get(0).setDiffChunks(Collections.singletonList(
+            "@@ -3 +3 @@\n-  return new Object();\n+  return null;\n"));
+        AtomicInteger turns = new AtomicInteger();
+        ReviewBatchOutput output = service.open(context, true, source).review(prompt, true, turn -> {
+            if (turns.incrementAndGet() == 1) return reply(DRAFT.replace("\"line\":1", "\"line\":3"));
+            assertTrue(turn.getUserPrompt().contains("B3|return new Object();"));
+            assertTrue(turn.getUserPrompt().contains("H3|return null;"));
+            String delta = supported ? ",\"delta\":{\"kind\":\"REGRESSION\",\"input\":\"loadOrder()\","
+                + "\"baseLine\":3,\"before\":\"object\",\"after\":\"null\"}" : "";
+            return reply("{\"verdicts\":[{\"id\":1,\"decision\":\"CONFIRM\",\"reason\":\"调用方解引用\"" + delta + "}]}");
+        });
+        assertEquals(2, turns.get());
+        assertTrue(output.getInvestigationTrace().contains("BASE_COMPARISON 1"));
+        assertEquals(!supported, output.getInvestigationTrace().contains("BASE_UNSUPPORTED C1"));
+        assertEquals(supported ? "DIFF_ONLY" : "NEEDS_CONFIRMATION",
+            output.getSummary().getComments().get(0).getEvidenceType());
+        assertFalse(output.getInvestigationTrace().toString().contains("loadOrder"));
+        verify(source).read("A.java", base);
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {2, 3})
     void evidenceRecheckOnlyUsesAnAvailableSlotAndTheSpecificCaller(int budget) {
         properties.getReviewContext().setMaxExtraModelCalls(budget);
@@ -553,6 +631,103 @@ class ReviewInvestigationServiceTest {
         assertEquals(budget == 3, output.getInvestigationTrace().contains("RECHECK_TURN"));
         assertEquals(budget == 3 ? "DIFF_ONLY" : "NEEDS_CONFIRMATION",
             output.getSummary().getComments().get(0).getEvidenceType());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"VALID", "WRONG_QUOTE", "UNSEEN", "SAME", "SAME_OUTCOME", "MISSING_DELTA"})
+    void repairsStructuralErrorsOnlyWithAnIndependentCitedComparison(String scenario) {
+        String base = "2222222222222222222222222222222222222222";
+        context.setTargetRef(base);
+        properties.getReviewContext().setMaxExtraModelCalls(3);
+        when(source.paths(HEAD)).thenReturn(Collections.singletonList("A.java"));
+        when(source.paths(base)).thenReturn(Collections.singletonList("A.java"));
+        when(source.read("A.java", HEAD)).thenReturn("class A {\n Object loadOrder() {\n  return null;\n }\n}");
+        when(source.read("A.java", base)).thenReturn("class A {\n Object loadOrder() {\n  return new Object();\n }\n}");
+        prompt.getFiles().get(0).setDiffChunks(Collections.singletonList(
+            "@@ -3 +3 @@\n-  return new Object();\n+  return null;\n"));
+        String delta = ",\"delta\":{\"kind\":\"REGRESSION\",\"input\":\"read\",\"baseLine\":3,"
+            + "\"before\":\"object\",\"after\":\"null\"}";
+        AtomicInteger turns = new AtomicInteger();
+        ReviewBatchOutput output = service.open(context, true, source).review(prompt, true, turn -> {
+            int index = turns.incrementAndGet();
+            if (index == 1) return reply("{\"queries\":[]}");
+            if (index == 2) return reply(DRAFT.replace("\"line\":1", "\"line\":3"));
+            if (index == 3) {
+                String first = "SAME".equals(scenario) ? delta.replace("REGRESSION", "SAME")
+                    : "SAME_OUTCOME".equals(scenario) ? delta.replace("object", "null") : "";
+                return reply("{\"verdicts\":[{\"id\":1,\"decision\":\"CONFIRM\",\"reason\":\"first-pass-secret\"" + first + "}]}");
+            }
+            assertEquals(2048, turn.getOutputTokenLimit());
+            assertTrue(turn.getUserPrompt().contains("B3|return new Object();"));
+            assertTrue(turn.getUserPrompt().contains("H3|return null;"));
+            assertFalse(turn.getUserPrompt().contains("first-pass-secret"));
+            String second = "MISSING_DELTA".equals(scenario) ? ""
+                : "UNSEEN".equals(scenario) ? delta.replace("Line\":3", "Line\":99") : delta;
+            String quote = "WRONG_QUOTE".equals(scenario) ? "return null;" : "return new Object();";
+            return reply("{\"verdicts\":[{\"id\":1,\"decision\":\"CONFIRM\",\"reason\":\"读取后返回空值导致异常\","
+                + "\"countercheck\":\"旧实现直接返回非空实例\",\"line\":3,\"quote\":\"" + quote + "\"" + second + "}]}");
+        });
+        boolean contradictory = scenario.startsWith("SAME");
+        assertEquals(contradictory ? 3 : 4, turns.get());
+        assertEquals("VALID".equals(scenario) ? "DIFF_ONLY" : "NEEDS_CONFIRMATION",
+            output.getSummary().getComments().get(0).getEvidenceType());
+        assertFalse(output.getInvestigationTrace().toString().contains("first-pass-secret"));
+        assertEquals(!contradictory, output.getInvestigationTrace().contains("BASE_RECHECK C1"));
+        assertTrue(output.getInvestigationTrace().contains("VERDICT VERIFY C1 CONFIRM"));
+        assertEquals(!contradictory, output.getInvestigationTrace().contains("VERDICT RECHECK C1 CONFIRM"));
+        verify(source).read("A.java", base);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 3, 4})
+    void recoversOnlyMissingIdsOnceAndKeepsPriorDecisionsOnFailure(int budget) {
+        properties.getReviewContext().setMaxExtraModelCalls(budget);
+        AtomicInteger calls = new AtomicInteger();
+        ReviewBatchOutput result = service.open(context, true, source).review(prompt, true, turn -> {
+            switch (calls.incrementAndGet()) {
+                case 1: return reply("{\"queries\":[]}");
+                case 2:
+                    return reply(DRAFT.replace("}]}", "},{\"filePath\":\"A.java\",\"line\":1,"
+                        + "\"message\":\"漏答的第二个问题\",\"severity\":\"HIGH\",\"evidenceType\":\"DIFF_ONLY\"}]}"));
+                case 3:
+                    return reply("{\"suggestedScore\":95,\"verdicts\":[{\"id\":1,\"decision\":\"REFUTE\","
+                        + "\"reason\":\"调用方已经检查\"}]}");
+                case 4:
+                    assertTrue(turn.getUserPrompt().contains("漏答的第二个问题"));
+                    assertFalse(turn.getUserPrompt().contains("订单为空时抛异常"));
+                    assertFalse(turn.getSystemPrompt().contains("TRACE_CALLERS"));
+                    assertEquals(properties.getReviewContext().getOutputLimits().getVerify(), turn.getOutputTokenLimit());
+                    if (budget == 4) return reply("invalid-json");
+                    return reply("{\"verdicts\":[{\"id\":2,\"decision\":\"CONFIRM\",\"reason\":\"可由调用方触发\"}]}");
+                default: throw new AssertionError("unexpected call");
+            }
+        });
+        assertEquals(budget == 2 ? 3 : 4, calls.get());
+        assertEquals((calls.get() - 1) * 10, result.getAdditionalInputTokens());
+        assertTrue(result.getInvestigationTrace().contains("C1 REFUTE"));
+        assertEquals(budget == 4, result.getInvestigationTrace().contains("RECOVER_UNAVAILABLE"));
+        assertEquals(budget == 3, result.getInvestigationTrace().contains("RECOVER_ADDED C2"));
+        assertEquals(1, result.getSummary().getComments().size());
+        assertEquals(budget != 3, "NEEDS_CONFIRMATION".equals(result.getSummary().getComments().get(0).getEvidenceType()));
+    }
+
+    @Test
+    void reservesDeletionHintsAndBinaryCompatibilityQuestionsForTheIndependentPass() {
+        properties.getReviewContext().setMaxExtraModelCalls(2);
+        properties.getReviewContext().setOmissionReviewEnabled(true);
+        String patch = "@@ -1 +1 @@\n-public static Object find() {\n+public static String find() {\n";
+        prompt.getFiles().get(0).setDiffChunks(Collections.singletonList(patch));
+        AtomicInteger calls = new AtomicInteger();
+        service.open(context, true, source).review(prompt, true, turn -> {
+            int index = calls.incrementAndGet();
+            assertEquals(index == 2, turn.getFiles().get(0).getDiffChunks().get(0).contains("-1|"));
+            assertEquals(index == 2, turn.getSystemPrompt().contains("comments[].oldLine"));
+            assertEquals(index == 2, turn.getUserPrompt().contains("JVM 描述符"));
+            return reply(index == 1 ? DRAFT : index == 2 ? "{\"comments\":[]}"
+                : "{\"verdicts\":[{\"id\":1,\"decision\":\"REFUTE\",\"reason\":\"代码路径不通\"}]}");
+        });
+        assertEquals(3, calls.get());
+        assertEquals(patch, prompt.getFiles().get(0).getDiffChunks().get(0));
     }
 
     private ChatCompletionResponse reply(String json) {
