@@ -10,6 +10,7 @@ import com.vemo.codereview.platform.gitlab.model.GitLabCommitNoteRequest;
 import com.vemo.codereview.platform.gitlab.model.GitLabNoteRequest;
 import com.vemo.codereview.platform.gitlab.model.GitLabProjectPayload;
 import com.vemo.codereview.platform.gitlab.model.GitLabTreeEntry;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.net.URLEncoder;
@@ -18,6 +19,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -101,15 +103,7 @@ public class GitLabApiClient {
     }
 
     public GitLabChangesPayload getMergeRequestChanges(String baseUrl, Long projectId, String mergeRequestIid, String token) {
-        String url = resolveBaseUrl(baseUrl)
-            + "/api/v4/projects/" + projectId
-            + "/merge_requests/" + mergeRequestIid + "/changes";
-        Request request = new Request.Builder()
-            .url(url)
-            .header("PRIVATE-TOKEN", resolveApiToken(token))
-            .get()
-            .build();
-        GitLabChangesPayload payload = execute(request, GitLabChangesPayload.class);
+        GitLabChangesPayload payload = fetchMergeRequestChanges(baseUrl, projectId, mergeRequestIid, token);
         if (payload == null || payload.getChanges() == null || Boolean.TRUE.equals(payload.getOverflow())) {
             throw new DomainException(DIFF_INCOMPLETE, "GitLab merge request file list is missing or overflowed");
         }
@@ -121,9 +115,55 @@ public class GitLabApiClient {
         return payload;
     }
 
+    /** Raw response for engines that apply their own completeness policy. */
+    public GitLabChangesPayload fetchMergeRequestChanges(String baseUrl, Long projectId, String mergeRequestIid, String token) {
+        String url = resolveBaseUrl(baseUrl)
+            + "/api/v4/projects/" + projectId
+            + "/merge_requests/" + mergeRequestIid + "/changes";
+        Request request = new Request.Builder()
+            .url(url)
+            .header("PRIVATE-TOKEN", resolveApiToken(token))
+            .get()
+            .build();
+        return execute(request, GitLabChangesPayload.class);
+    }
+
+    /** A partial history cannot prove which base a previous review used. Bound the extra read to one page. */
+    public List<JsonNode> getCompleteMergeRequestVersions(String baseUrl, Long projectId, long iid, String token) {
+        Request request = new Request.Builder()
+            .url(resolveBaseUrl(baseUrl) + "/api/v4/projects/" + projectId
+                + "/merge_requests/" + iid + "/versions?per_page=" + PAGE_SIZE)
+            .header("PRIVATE-TOKEN", resolveApiToken(token))
+            .get()
+            .build();
+        Page<JsonNode[]> versions = executePage(request, JsonNode[].class);
+        String total = versions.headers.get("X-Total");
+        String pages = versions.headers.get("X-Total-Pages");
+        if (versions.body == null || versions.body.length >= PAGE_SIZE
+            || (StringUtils.hasText(total) && !Integer.toString(versions.body.length).equals(total))
+            || (StringUtils.hasText(pages) && !"1".equals(pages))
+            || hasNextPage(versions.headers, 1, "GITLAB_RESPONSE_PARSE_ERROR")) {
+            return Collections.emptyList();
+        }
+        return Arrays.asList(versions.body);
+    }
+
+    public List<GitLabChangesPayload.Change> getCommitDiffFirstPage(
+        String baseUrl, Long projectId, String commitSha, String token) {
+        Request request = new Request.Builder()
+            .url(commitDiffUrl(baseUrl, projectId, commitSha))
+            .header("PRIVATE-TOKEN", resolveApiToken(token))
+            .build();
+        return Arrays.asList(execute(request, GitLabChangesPayload.Change[].class));
+    }
+
+    private String commitDiffUrl(String baseUrl, Long projectId, String commitSha) {
+        return resolveBaseUrl(baseUrl) + "/api/v4/projects/" + projectId
+            + "/repository/commits/" + encodeQueryParam(commitSha) + "/diff";
+    }
+
     public List<GitLabChangesPayload.Change> getCommitDiff(String baseUrl, Long projectId, String commitSha, String token) {
-        String endpoint = resolveBaseUrl(baseUrl) + "/api/v4/projects/" + projectId
-            + "/repository/commits/" + encodeQueryParam(commitSha) + "/diff?per_page=" + PAGE_SIZE;
+        String endpoint = commitDiffUrl(baseUrl, projectId, commitSha) + "?per_page=" + PAGE_SIZE;
         String resolvedToken = resolveApiToken(token);
         List<GitLabChangesPayload.Change> changes = new ArrayList<>();
         Set<String> seenPaths = new HashSet<>();
@@ -192,6 +232,13 @@ public class GitLabApiClient {
     }
 
     public GitLabComparePayload compare(String baseUrl, Long projectId, String before, String after, String token) {
+        GitLabComparePayload payload = fetchCompare(baseUrl, projectId, before, after, token);
+        validateCompare(payload);
+        return payload;
+    }
+
+    /** Raw comparison for engines that apply their own per-file validation. */
+    public GitLabComparePayload fetchCompare(String baseUrl, Long projectId, String before, String after, String token) {
         HttpUrl url = HttpUrl.parse(resolveBaseUrl(baseUrl)
             + "/api/v4/projects/" + projectId + "/repository/compare").newBuilder()
             .addQueryParameter("from", before)
@@ -203,9 +250,7 @@ public class GitLabApiClient {
             .header("PRIVATE-TOKEN", resolveApiToken(token))
             .get()
             .build();
-        GitLabComparePayload payload = execute(request, GitLabComparePayload.class);
-        validateCompare(payload);
-        return payload;
+        return execute(request, GitLabComparePayload.class);
     }
 
     private void validateCompare(GitLabComparePayload payload) {

@@ -58,8 +58,11 @@ public class ReviewInvestigationService {
     private final ReviewResponseParser responseParser;
     private final ReviewCommentLocator locator;
 
-    public Session open(ReviewExecutionContext context, boolean contextEnabled, Long projectId, String url, String token) {
-        return open(context, contextEnabled, new ReviewRepositoryQueries.Source() {
+    // The worker has already checked the task assignment. The project list below is for standalone replays.
+    public Session openForV2Task(ReviewExecutionContext context, boolean contextEnabled,
+                                 Long projectId, String url, String token) {
+        if (context.getProjectId() == null) return null;
+        return start(context, contextEnabled, new ReviewRepositoryQueries.Source() {
             @Override
             public String firstParent(String head) {
                 return repository.findFirstParentSha(url, projectId, head, token);
@@ -82,6 +85,11 @@ public class ReviewInvestigationService {
         if (context.getProjectId() == null || !limits.getInvestigationProjectIds().contains(context.getProjectId())) {
             return null;
         }
+        return start(context, contextEnabled, source);
+    }
+
+    private Session start(ReviewExecutionContext context, boolean contextEnabled, ReviewRepositoryQueries.Source source) {
+        AppProperties.ReviewContext limits = properties.getReviewContext();
         ReviewRepositoryQueries queries = contextEnabled && ReviewRepositoryQueries.pinned(context.getSourceRef())
                 && limits.getMaxInvestigationFiles() > 0
             ? new ReviewRepositoryQueries(context, filter, source, limits.getMaxFileBytes(), limits.getMaxInvestigationFiles())

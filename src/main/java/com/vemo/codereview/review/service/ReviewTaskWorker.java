@@ -4,17 +4,18 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.vemo.codereview.common.exception.DomainException;
 import com.vemo.codereview.dashboard.entity.ProjectProfileEntity;
 import com.vemo.codereview.llm.model.ChatCompletionResponse;
-import com.vemo.codereview.llm.service.LlmGatewayService;
 import com.vemo.codereview.llm.service.LlmConfigResolverService;
-import com.vemo.codereview.llm.model.LlmRuntimeConfig;
 import com.vemo.codereview.notify.model.ReviewNotificationMetadata;
 import com.vemo.codereview.notify.service.WeComNotificationService;
 import com.vemo.codereview.platform.gitlab.model.GitLabChangesPayload;
 import com.vemo.codereview.platform.gitlab.service.GitLabCommentPublisher;
-import com.vemo.codereview.platform.gitlab.service.GitLabReviewTargetService;
 import com.vemo.codereview.project.service.ProjectConfigService;
 import com.vemo.codereview.project.service.ProjectBranchReviewPolicy;
 import com.vemo.codereview.projecttemplate.service.ProjectTemplateResolverService;
+import com.vemo.codereview.review.engine.ReviewChangeSource;
+import com.vemo.codereview.review.engine.ReviewEngineInput;
+import com.vemo.codereview.review.engine.ReviewEngineOutput;
+import com.vemo.codereview.review.engine.v1.V1ReviewEngine;
 import com.vemo.codereview.review.entity.CodeReviewCommentEntity;
 import com.vemo.codereview.review.entity.CodeReviewEventEntity;
 import com.vemo.codereview.review.entity.CodeReviewResultEntity;
@@ -24,13 +25,6 @@ import com.vemo.codereview.review.mapper.ReviewEventStoreMapper;
 import com.vemo.codereview.review.mapper.ReviewTaskStoreMapper;
 import com.vemo.codereview.review.mapper.ReviewResultStoreMapper;
 import com.vemo.codereview.review.model.ReviewExecutionContext;
-import com.vemo.codereview.review.model.ReviewFixStatus;
-import com.vemo.codereview.review.model.ReviewPromptPayload;
-import com.vemo.codereview.review.model.ReviewSummary;
-import com.vemo.codereview.review.model.ReviewCommentDraft;
-import com.vemo.codereview.review.model.ReviewSemanticUnit;
-import com.vemo.codereview.review.model.ReviewExecutionBatch;
-import com.vemo.codereview.review.model.ReviewBatchOutput;
 import com.vemo.codereview.review.model.AggregatedReviewOutput;
 import com.vemo.codereview.review.model.MrReviewCompletion;
 import com.vemo.codereview.review.model.ReviewTaskLifecycle;
@@ -39,12 +33,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
-import java.util.HashSet;
-import java.util.Set;
-import java.util.stream.Collectors;
 import java.util.Objects;
 import java.util.List;
-import java.util.Collections;
 import java.util.TimeZone;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -64,11 +54,7 @@ public class ReviewTaskWorker {
     @Autowired
     private ReviewResultStoreMapper codeReviewResultMapper;
     private final ReviewEventStoreMapper reviewEventStoreMapper;
-    private final GitLabReviewTargetService gitLabReviewTargetService;
-    private final PromptBuilderService promptBuilderService;
-    private final LlmGatewayService llmGatewayService;
-    private final ReviewResponseParser reviewResultParser;
-    private final ReviewScoreService reviewScoreService;
+    private final V1ReviewEngine engine;
     private final ReviewResultPersistenceService reviewResultPersistenceService;
     private final GitLabCommentPublisher gitLabCommentPublisher;
     private final ReviewRetryService reviewRetryService;
@@ -79,15 +65,8 @@ public class ReviewTaskWorker {
     private final ProjectBranchReviewPolicy branchPolicy;
     private final ProjectTemplateResolverService projectTemplateResolverService;
     private final ReviewRuleService reviewRuleService;
-    private final ReviewContextEnrichmentService reviewContextEnrichmentService;
     private final ObjectMapper objectMapper;
     private final LlmConfigResolverService llmConfigResolverService;
-    private final ReviewSemanticUnitPlanner reviewSemanticUnitPlanner;
-    private final ReviewBatchPlanner reviewBatchPlanner;
-    private final ReviewBatchExecutor reviewBatchExecutor;
-    private final ReviewBatchAggregator reviewBatchAggregator;
-    private final ReviewRelatedSourceService relatedSources;
-    private final ReviewInvestigationService investigations;
 
     public ReviewExecutionContext process(Long taskId) {
         return process(taskId, true, UUID.randomUUID().toString());
@@ -140,7 +119,6 @@ public class ReviewTaskWorker {
         CodeReviewEventEntity startingEvent = task.getEventId() == null ? null
             : reviewEventStoreMapper.selectById(task.getEventId());
         String expectedMrHeadSha = startingEvent == null ? null : startingEvent.getMrHeadSha();
-        boolean completedAtomically = false;
         boolean markEventProcessedAfterCompletion = false;
         ReviewExecutionContext context = null;
         ProjectProfileEntity projectConfig = null;
@@ -156,86 +134,23 @@ public class ReviewTaskWorker {
             String gitLabProjectUrl = resolveGitLabProjectUrl(task, projectConfig);
             String gitLabApiToken = resolveGitLabApiToken(projectConfig);
             long contextStartNs = System.nanoTime();
-            context = buildReviewContext(task, projectConfig, gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
+            context = buildReviewContext(task, projectConfig, gitLabProjectId, gitLabProjectUrl, gitLabApiToken, engine.changes());
             if ("MR_REVIEW".equals(task.getTaskType()) && !matchesMr(startingEvent, context.getMergeRequestChanges())) {
                 log.info("Canceling MR review with mismatched or unverified target/head. taskId={}", task.getId());
                 reviewStateService.cancelStale(task.getId(), executionToken);
                 return null;
             }
-            reviewContextEnrichmentService.enrich(context, projectConfig, gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
-            log.info("review context built. taskId={}, targetType={}, gitlabFetchAndContextMs={}, elapsedMs={}",
+            log.info("review diff fetched. taskId={}, targetType={}, gitlabFetchMs={}, elapsedMs={}",
                 task.getId(), context.getTargetType(), elapsedMs(contextStartNs), elapsedMs(workerStartNs));
-            LlmRuntimeConfig runtimeConfig = llmConfigResolverService.resolve(task.getProjectId());
-            CodeReviewResultEntity persistedResult;
-            ReviewSummary completedSummary;
-            if (runtimeConfig == null) {
-                ReviewPromptPayload reviewPrompt = promptBuilderService.build(context);
-                ChatCompletionResponse llmResponse = llmGatewayService.review(task.getProjectId(), reviewPrompt);
-                ReviewSummary reviewSummary = reviewResultParser.parse(llmResponse);
-                reviewScoreService.applyScores(reviewSummary);
-                completedSummary = reviewSummary;
-                if ("MR_REVIEW".equals(task.getTaskType())) {
-                    MrReviewCompletion completion = reviewResultPersistenceService.completeMrReview(
-                        task.getId(), expectedMrHeadSha, executionToken, "openai-compatible",
-                        llmResponse.getModel(), reviewSummary, llmResponse, context);
-                    if (!completion.isCompleted()) {
-                        log.info("review task result stale. taskId={}, expectedHead={}", task.getId(), expectedMrHeadSha);
-                        return context;
-                    }
-                    completedAtomically = true;
-                    persistedResult = completion.getResult();
-                } else {
-                    persistedResult = reviewResultPersistenceService.completeReview(task.getId(), executionToken, "openai-compatible",
-                        llmResponse.getModel(), reviewSummary, llmResponse, context);
-                    if (persistedResult == null) {
-                        log.info("review task result ignored because execution token is no longer current. taskId={}",
-                            task.getId());
-                        return context;
-                    }
-                    completedAtomically = true;
-                    markEventProcessedAfterCompletion = true;
-                }
-            } else {
-                boolean contextEnabled = projectConfig != null && !Boolean.FALSE.equals(projectConfig.getReviewContextEnabled());
-                List<ReviewSemanticUnit> units = reviewSemanticUnitPlanner.plan(context, contextEnabled);
-                if (contextEnabled) {
-                    relatedSources.attach(context, units, gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
-                }
-                ReviewInvestigationService.Session session = investigations.open(context, contextEnabled,
-                    gitLabProjectId, gitLabProjectUrl, gitLabApiToken);
-                Integer outputLimit = runtimeConfig.getMaxTokens();
-                List<ReviewExecutionBatch> batches = reviewBatchPlanner.plan(units,
-                    session == null ? outputLimit : session.reviewOutputLimit(outputLimit));
-                AggregatedReviewOutput aggregate;
-                if (batches.isEmpty()) {
-                    aggregate = emptyAggregate(runtimeConfig);
-                } else {
-                    List<ReviewBatchOutput> outputs = reviewBatchExecutor.execute(
-                        task.getId(), task.getProjectId(), context, batches, runtimeConfig, session);
-                    aggregate = reviewBatchAggregator.aggregate(outputs);
-                }
-                completedSummary = aggregate.getSummary();
-                if ("MR_REVIEW".equals(task.getTaskType())) {
-                    MrReviewCompletion completion = reviewResultPersistenceService.completeMrReview(
-                        task.getId(), expectedMrHeadSha, executionToken, aggregate, context);
-                    if (!completion.isCompleted()) {
-                        log.info("review task result stale. taskId={}, expectedHead={}", task.getId(), expectedMrHeadSha);
-                        return context;
-                    }
-                    completedAtomically = true;
-                    persistedResult = completion.getResult();
-                } else {
-                    persistedResult = reviewResultPersistenceService.completeAggregatedReview(
-                        task.getId(), executionToken, aggregate, context);
-                    if (persistedResult == null) {
-                        log.info("review task result ignored because execution token is no longer current. taskId={}",
-                            task.getId());
-                        return context;
-                    }
-                    completedAtomically = true;
-                    markEventProcessedAfterCompletion = true;
-                }
+            ReviewEngineInput input = new ReviewEngineInput(context, projectConfig, gitLabProjectId, gitLabProjectUrl,
+                gitLabApiToken, () -> llmConfigResolverService.resolve(task.getProjectId()));
+            ReviewEngineOutput output = engine.execute(input);
+            CodeReviewResultEntity persistedResult = persistIfCurrent(task, expectedMrHeadSha, executionToken, context, output);
+            if (persistedResult == null) {
+                log.info("Review discarded after task or MR changed. taskId={}, expectedHead={}", task.getId(), expectedMrHeadSha);
+                return context;
             }
+            markEventProcessedAfterCompletion = !"MR_REVIEW".equals(task.getTaskType());
             log.info("review result persisted. taskId={}, resultId={}, elapsedMs={}",
                 task.getId(), persistedResult.getId(), elapsedMs(workerStartNs));
             if (Boolean.TRUE.equals(projectConfig.getGitlabNoteEnabled())
@@ -259,7 +174,7 @@ public class ReviewTaskWorker {
                 try {
                     weComNotificationService.notifyReviewResult(
                         task.getProjectId(), buildNotificationMetadata(task, context, projectConfig), persistedResult,
-                        confirmedComments(completedSummary, comments),
+                        comments,
                         projectConfig.getWecomWebhookUrl());
                     markWeComSuccess(persistedResult);
                 } catch (RuntimeException ex) {
@@ -287,40 +202,29 @@ public class ReviewTaskWorker {
             throw ex;
         }
 
-        if (completedAtomically) {
-            if (markEventProcessedAfterCompletion) {
-                markEventProcessedSafely(task.getEventId());
-            }
-            log.info("review task finished. taskId={}, totalMs={}", task.getId(), elapsedMs(workerStartNs));
-            return context;
+        if (markEventProcessedAfterCompletion) {
+            markEventProcessedSafely(task.getEventId());
         }
-        task.setFixStatus(ReviewFixStatus.TO_BE_FIXED.name());
-        task.setFixSubmittedBy(null);
-        task.setFixSubmittedAt(null);
-        task.setFixReviewedBy(null);
-        task.setFixReviewedAt(null);
-        task.setFixReviewComment(null);
-        reviewStateService.markTaskSuccess(task);
-        markEventProcessedSafely(task.getEventId());
         log.info("review task finished. taskId={}, totalMs={}", task.getId(), elapsedMs(workerStartNs));
         return context;
     }
 
-    private AggregatedReviewOutput emptyAggregate(LlmRuntimeConfig runtimeConfig) {
-        ReviewSummary summary = new ReviewSummary();
-        summary.setRiskLevel("LOW");
-        summary.setSummary("本次变更未包含符合审查范围的代码文件");
-        summary.setBriefSummary("本次变更未包含符合审查范围的代码文件");
-        summary.setComments(Collections.<com.vemo.codereview.review.model.ReviewCommentDraft>emptyList());
-        AggregatedReviewOutput output = new AggregatedReviewOutput();
-        output.setSummary(summary);
-        output.setProviderName("openai-compatible");
-        output.setModelName(runtimeConfig.getModelName());
-        output.setInputTokens(0);
-        output.setOutputTokens(0);
-        output.setLatencyMs(0L);
-        output.setRawResponse("[]");
-        return output;
+    private CodeReviewResultEntity persistIfCurrent(CodeReviewTaskEntity task, String expectedMrHeadSha, String token,
+                                                    ReviewExecutionContext context, ReviewEngineOutput output) {
+        Long id = task.getId();
+        ChatCompletionResponse response = output.getResponse();
+        AggregatedReviewOutput aggregate = output.getAggregate();
+        if ("MR_REVIEW".equals(task.getTaskType())) {
+            MrReviewCompletion completion = aggregate != null
+                ? reviewResultPersistenceService.completeMrReview(id, expectedMrHeadSha, token, aggregate, context)
+                : reviewResultPersistenceService.completeMrReview(id, expectedMrHeadSha, token, "openai-compatible",
+                    response.getModel(), output.getSummary(), response, context);
+            return completion.isCompleted() ? completion.getResult() : null;
+        }
+        return aggregate != null
+            ? reviewResultPersistenceService.completeAggregatedReview(id, token, aggregate, context)
+            : reviewResultPersistenceService.completeReview(id, token, "openai-compatible", response.getModel(),
+                output.getSummary(), response, context);
     }
 
     private void markEventProcessedSafely(Long eventId) {
@@ -357,7 +261,8 @@ public class ReviewTaskWorker {
         ProjectProfileEntity projectConfig,
         Long gitLabProjectId,
         String gitLabProjectUrl,
-        String gitLabApiToken) {
+        String gitLabApiToken,
+        ReviewChangeSource changesSource) {
         ReviewExecutionContext context = new ReviewExecutionContext();
         context.setTaskId(task.getId());
         context.setEventId(task.getEventId());
@@ -374,7 +279,7 @@ public class ReviewTaskWorker {
         GitLabChangesPayload changes;
         if ("MR_REVIEW".equals(task.getTaskType())) {
             context.setTargetType("merge_request");
-            changes = gitLabReviewTargetService.getMergeRequestChanges(
+            changes = changesSource.getMergeRequestChanges(
                 gitLabProjectUrl,
                 gitLabProjectId,
                 task.getTargetId(),
@@ -393,12 +298,12 @@ public class ReviewTaskWorker {
                     ? (push.getCommits() == null ? 0 : push.getCommits().size()) : push.getTotalCommitsCount());
                 context.setSourceRef(push.getAfter());
                 context.setTargetRef(push.getBefore());
-                changes = gitLabReviewTargetService.getPushChanges(
+                changes = changesSource.getPushChanges(
                     gitLabProjectUrl, gitLabProjectId, push.getBefore(), push.getAfter(), event.getSubmitBranch(),
                     push, gitLabApiToken);
             } else {
                 context.setTargetType("commit");
-                changes = gitLabReviewTargetService.getCommitChanges(
+                changes = changesSource.getCommitChanges(
                     gitLabProjectUrl, gitLabProjectId, task.getTargetId(), task.getTargetTitle(), gitLabApiToken);
             }
         } else {
@@ -612,16 +517,6 @@ public class ReviewTaskWorker {
                                       CodeReviewEventEntity startingEvent) {
         return snapshot != null && Boolean.TRUE.equals(snapshot.getWecomNotifyEnabled())
             && ReviewOutputPolicy.canNotifyWeCom(snapshot, currentOwner(task, startingEvent));
-    }
-
-    private List<CodeReviewCommentEntity> confirmedComments(ReviewSummary summary, List<CodeReviewCommentEntity> comments) {
-        if (summary == null || summary.getComments() == null || comments == null) return comments;
-        Set<String> pending = new HashSet<>();
-        for (ReviewCommentDraft draft : summary.getComments()) {
-            if ("NEEDS_CONFIRMATION".equalsIgnoreCase(draft.getEvidenceType())) pending.add(draft.getCommentHash());
-        }
-        if (pending.isEmpty()) return comments;
-        return comments.stream().filter(comment -> !pending.contains(comment.getCommentHash())).collect(Collectors.toList());
     }
 
     private void markWeComPending(CodeReviewResultEntity result) {

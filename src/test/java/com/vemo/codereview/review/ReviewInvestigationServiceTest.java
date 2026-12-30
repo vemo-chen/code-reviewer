@@ -75,6 +75,20 @@ class ReviewInvestigationServiceTest {
     }
 
     @Test
+    void anAssignedTaskNeedsNoSecondAllowlistAndStillHonorsTheContextSwitch() {
+        properties.getReviewContext().getInvestigationProjectIds().clear();
+        assertNotNull(service.openForV2Task(context, true, 77L, "unused", null));
+        ReviewBatchOutput output = service.openForV2Task(context, false, 77L, "unused", null)
+            .review(prompt, true, turn -> {
+                assertFalse(turn.getSystemPrompt().contains("FIND_CALLERS"));
+                return reply("{\"comments\":[]}");
+            });
+        assertEquals(1, output.getInvestigationTrace().size());
+        context.setProjectId(null);
+        assertNull(service.openForV2Task(context, true, 77L, "unused", null));
+    }
+
+    @Test
     void separatesEvidencePlanningFromReviewAndKeepsExactDiffForValidation() {
         AtomicInteger turns = new AtomicInteger();
         String patch = "@@ -7,2 +7,2 @@\n-void old() {}\n class A {\n+  void run() {}\n";

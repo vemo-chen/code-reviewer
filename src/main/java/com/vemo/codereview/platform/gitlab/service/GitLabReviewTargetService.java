@@ -9,6 +9,7 @@ import com.vemo.codereview.platform.gitlab.model.GitLabComparePayload;
 import com.vemo.codereview.platform.gitlab.model.GitLabCommitNoteRequest;
 import com.vemo.codereview.platform.gitlab.model.GitLabNoteRequest;
 import com.vemo.codereview.project.service.GitLabProjectResolver;
+import com.vemo.codereview.review.engine.ReviewChangeSource;
 import com.vemo.codereview.webhook.model.GitLabWebhookPayload;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -23,7 +24,7 @@ import org.springframework.util.StringUtils;
 
 @Slf4j
 @Service
-public class GitLabReviewTargetService {
+public class GitLabReviewTargetService implements ReviewChangeSource {
 
     private final GitLabApiClient gitLabApiClient;
     private final GitLabProjectResolver gitLabProjectResolver;
@@ -49,6 +50,7 @@ public class GitLabReviewTargetService {
         return getMergeRequestChanges(null, projectId, mergeRequestIid, token);
     }
 
+    @Override
     public GitLabChangesPayload getMergeRequestChanges(String gitlabProjectUrl, Long projectId,
                                                        String mergeRequestIid, String token) {
         long startNs = System.nanoTime();
@@ -74,6 +76,7 @@ public class GitLabReviewTargetService {
         return getCommitChanges(null, projectId, commitSha, title, token);
     }
 
+    @Override
     public GitLabChangesPayload getCommitChanges(String gitlabProjectUrl, Long projectId,
                                                  String commitSha, String title, String token) {
         long startNs = System.nanoTime();
@@ -110,6 +113,7 @@ public class GitLabReviewTargetService {
         }
     }
 
+    @Override
     public GitLabChangesPayload getPushChanges(String gitlabProjectUrl, Long projectId,
                                                String before, String after, String branch,
                                                GitLabWebhookPayload push, String token) {

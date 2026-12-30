@@ -31,10 +31,11 @@ services:
     depends_on:
       - mysql
     network_mode: host
-    command: >
-      java -jar /app/app.jar
-      --spring.profiles.active=prod
-      --spring.config.additional-location=file:/app/config/
+    # The image ENTRYPOINT starts Java. Enable shadow access in application-prod.yml only after migration.
+    command:
+      - --spring.profiles.active=prod
+      - --spring.config.additional-location=file:/app/config/
+      - --code-reviewer.app.instance-role=PLATFORM
     environment:
       LOG_DIR: /app/logs
       GITLAB_WEBHOOK_URL: ${GITLAB_WEBHOOK_URL:-}

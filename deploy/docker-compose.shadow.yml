@@ -1,0 +1,38 @@
+# Optional shadow worker. Deploy separately using the platform image and a restricted database account.
+# Start under its own Compose project only when choosing a separate worker.
+services:
+  review-shadow:
+    image: "${REVIEW_SHADOW_IMAGE:?Set REVIEW_SHADOW_IMAGE to the same pinned unified build}"
+    restart: unless-stopped
+    # Match the existing Linux backend's route to MySQL. SHADOW starts no HTTP listener.
+    network_mode: host
+    stop_grace_period: 120s
+    entrypoint: ["java", "-jar", "/app/app.jar"]
+    command:
+      - --spring.profiles.active=prod
+      - --spring.config.additional-location=file:/app/config/
+      - --spring.sql.init.mode=never
+      - --code-reviewer.app.instance-role=SHADOW
+      - --code-reviewer.shadow.enabled=true
+      - --code-reviewer.app.review-worker.enabled=false
+      - --code-reviewer.shadow.worker-enabled=true
+      - --code-reviewer.shadow.worker-count=1
+      - --spring.datasource.hikari.maximum-pool-size=4
+      - --spring.datasource.hikari.minimum-idle=1
+    environment:
+      TZ: Asia/Shanghai
+      LOG_DIR: /app/logs
+    volumes:
+      - type: bind
+        source: "${REVIEW_SHADOW_CONFIG:?Set REVIEW_SHADOW_CONFIG to an existing application-prod.yml}"
+        target: /app/config/application-prod.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${REVIEW_RULES:?Set REVIEW_RULES to the existing review-rules.md}"
+        target: /app/config/review-rules.md
+        read_only: true
+        bind:
+          create_host_path: false
+      - "${REVIEW_SHADOW_LOGS:?Set REVIEW_SHADOW_LOGS to a dedicated log directory}:/app/logs"

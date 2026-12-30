@@ -21,6 +21,7 @@ import com.vemo.codereview.review.model.MrReviewCompletion;
 import com.vemo.codereview.review.model.ReviewEventLifecycle;
 import com.vemo.codereview.review.model.ReviewFixStatus;
 import com.vemo.codereview.review.model.ReviewTaskLifecycle;
+import com.vemo.codereview.review.model.ReviewCodeSnippet;
 import com.vemo.codereview.review.model.ReviewCommentDraft;
 import com.vemo.codereview.review.model.ReviewExecutionContext;
 import com.vemo.codereview.review.model.ReviewFileContext;
@@ -381,30 +382,56 @@ public class ReviewResultPersistenceService {
         snapshot.setCommentId(commentEntity.getId());
         snapshot.setFilePath(draft.getFilePath());
         snapshot.setSuggestedCode(draft.getSuggestedCode());
-        if (draft.getVerifiedCurrentCode() != null) {
-            snapshot.setCurrentCode(draft.getVerifiedCurrentCode());
-            snapshot.setStartLine(draft.getCodeStartLine());
-            snapshot.setEndLine(draft.getCodeEndLine());
-        }
+        snapshot.setStartLine(draft.getCodeStartLine());
+        snapshot.setEndLine(draft.getCodeEndLine());
         snapshot.setEvidenceType(draft.getEvidenceType());
         snapshot.setConfidence(draft.getConfidence());
         snapshot.setCreatedAt(now);
-        snapshot.setRef(findFileRef(context, draft.getFilePath()));
+        fillCurrentCode(snapshot, draft, context);
         if (snapshot.getCurrentCode() != null || snapshot.getSuggestedCode() != null
             || snapshot.getEvidenceType() != null || snapshot.getConfidence() != null) {
             codeSnapshotMapper.insert(snapshot);
         }
     }
 
-    private String findFileRef(ReviewExecutionContext context, String filePath) {
-        if (context == null || context.getFileContexts() == null || filePath == null) {
-            return null;
+    private void fillCurrentCode(CodeReviewCommentCodeSnapshotEntity snapshot, ReviewCommentDraft draft,
+                                 ReviewExecutionContext context) {
+        if (context == null || context.getFileContexts() == null) {
+            return;
         }
         for (ReviewFileContext fileContext : context.getFileContexts()) {
-            if (fileContext != null && filePath.equals(fileContext.getFilePath())) {
-                return fileContext.getRef();
+            if (fileContext == null || !draft.getFilePath().equals(fileContext.getFilePath())) {
+                continue;
+            }
+            snapshot.setRef(fileContext.getRef());
+            ReviewCodeSnippet snippet = findSnippet(fileContext, draft);
+            if (snippet == null) {
+                return;
+            }
+            snapshot.setCurrentCode(snippet.getContent());
+            if (snapshot.getStartLine() == null) {
+                snapshot.setStartLine(snippet.getStartLine());
+            }
+            if (snapshot.getEndLine() == null) {
+                snapshot.setEndLine(snippet.getEndLine());
+            }
+            return;
+        }
+    }
+
+    private ReviewCodeSnippet findSnippet(ReviewFileContext fileContext, ReviewCommentDraft draft) {
+        if (fileContext.getSnippets() == null || fileContext.getSnippets().isEmpty()) {
+            return null;
+        }
+        if (draft.getLine() == null) {
+            return fileContext.getSnippets().get(0);
+        }
+        for (ReviewCodeSnippet snippet : fileContext.getSnippets()) {
+            if (snippet.getStartLine() != null && snippet.getEndLine() != null
+                && draft.getLine() >= snippet.getStartLine() && draft.getLine() <= snippet.getEndLine()) {
+                return snippet;
             }
         }
-        return null;
+        return fileContext.getSnippets().get(0);
     }
 }

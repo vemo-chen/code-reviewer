@@ -4,10 +4,12 @@ import com.vemo.codereview.report.model.DailyReportSummary;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
+@ConditionalOnProperty(name = "code-reviewer.app.instance-role", havingValue = "PLATFORM", matchIfMissing = true)
 public class DailyReportScheduler {
 
     private final DailyReportAggregationService dailyReportAggregationService;

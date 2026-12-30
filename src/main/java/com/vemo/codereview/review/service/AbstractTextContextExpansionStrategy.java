@@ -8,7 +8,7 @@ import java.util.List;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.StringUtils;
 
-abstract class AbstractTextContextExpansionStrategy {
+public abstract class AbstractTextContextExpansionStrategy {
 
     protected List<String> lines(String content) {
         if (content == null) {

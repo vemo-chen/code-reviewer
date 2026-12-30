@@ -9,7 +9,15 @@
 
 ## Backend
 
-Start the backend from the repository root:
+Use an isolated database. The default platform runs the original V1 workflow without shadow tables. To compare V2 on opted-in projects, see [shadow review](shadow-review.md). Only one platform should run against a shared database.
+
+For local API or UI work without consuming tasks, use the following arguments. The platform still runs scheduled reports, so keep outbound integrations disabled in development.
+
+```powershell
+mvn spring-boot:run "-Dspring-boot.run.arguments=--code-reviewer.app.instance-role=PLATFORM --code-reviewer.app.review-worker.enabled=false"
+```
+
+To run the default role from the repository root, use
 
 ```powershell
 mvn spring-boot:run

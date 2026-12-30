@@ -5,15 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.vemo.codereview.common.exception.DomainException;
 import com.vemo.codereview.llm.model.ChatCompletionResponse;
-import com.vemo.codereview.review.entity.CodeReviewCommentCodeSnapshotEntity;
-import com.vemo.codereview.review.mapper.ReviewCommentCodeSnapshotMapper;
-import com.vemo.codereview.review.mapper.ReviewCommentStoreMapper;
-import com.vemo.codereview.review.mapper.ReviewResultStoreMapper;
 import com.vemo.codereview.review.model.ReviewCodeSnippet;
 import com.vemo.codereview.review.model.ReviewCommentDraft;
 import com.vemo.codereview.review.model.ReviewExecutionBatch;
@@ -28,15 +23,14 @@ import com.vemo.codereview.review.service.DiffHunkParser;
 import com.vemo.codereview.review.service.PromptBuilderService;
 import com.vemo.codereview.review.service.ReviewCommentLocator;
 import com.vemo.codereview.review.service.ReviewResponseParser;
-import com.vemo.codereview.review.service.ReviewResultPersistenceService;
 import com.vemo.codereview.review.service.ReviewRuleService;
 import com.vemo.codereview.review.service.ReviewScoreService;
+import com.vemo.codereview.shadow.ShadowSnapshot;
 import java.util.Arrays;
 import java.util.Collections;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.ArgumentCaptor;
 
 class ReviewCommentLocatorTest {
     private static final String PATCH = "@@ -5,3 +10,4 @@\n before();\n-old();\n+  call();\n+++count;\n after();\n";
@@ -135,7 +129,8 @@ class ReviewCommentLocatorTest {
     void shouldNotPersistAnUnrelatedFirstSnippet(String line) {
         ReviewSummary summary = parse(line, null);
         locator.validate(summary, prompt(PATCH));
-        assertNull(snapshot(summary, context(snippet(1, 4, "wrong method"))).getCurrentCode());
+        summary.getComments().get(0).setExistingCode("wrong method");
+        assertNull(snapshot(summary).getVerifiedCurrentCode());
     }
 
     @Test
@@ -157,11 +152,11 @@ class ReviewCommentLocatorTest {
         new ReviewScoreService().applyScores(summary);
 
         assertEquals(Integer.valueOf(0), summary.getDeductionScore());
-        CodeReviewCommentCodeSnapshotEntity saved = snapshot(summary, context);
+        ReviewCommentDraft saved = snapshot(summary);
         assertEquals("NEEDS_CONFIRMATION", saved.getEvidenceType());
-        assertNull(saved.getCurrentCode());
-        assertNull(saved.getStartLine());
-        assertNull(saved.getEndLine());
+        assertNull(saved.getVerifiedCurrentCode());
+        assertNull(saved.getCodeStartLine());
+        assertNull(saved.getCodeEndLine());
     }
 
     @Test
@@ -172,11 +167,11 @@ class ReviewCommentLocatorTest {
         payload.getFiles().get(0).setContextSnippets(Collections.singletonList(method));
         locator.validate(summary, payload);
 
-        CodeReviewCommentCodeSnapshotEntity saved = snapshot(summary, context(method));
+        ReviewCommentDraft saved = snapshot(summary);
         assertEquals("DIFF_WITH_CONTEXT", saved.getEvidenceType());
-        assertEquals("  call();\n++count;", saved.getCurrentCode());
-        assertEquals(Integer.valueOf(11), saved.getStartLine());
-        assertEquals(Integer.valueOf(12), saved.getEndLine());
+        assertEquals("  call();\n++count;", saved.getVerifiedCurrentCode());
+        assertEquals(Integer.valueOf(11), saved.getCodeStartLine());
+        assertEquals(Integer.valueOf(12), saved.getCodeEndLine());
     }
 
     @Test
@@ -187,11 +182,11 @@ class ReviewCommentLocatorTest {
         payload.getFiles().get(0).setContextSnippets(Collections.singletonList(visible));
         locator.validate(summary, payload);
 
-        CodeReviewCommentCodeSnapshotEntity saved = snapshot(summary, context(snippet(1, 80, "other method")));
+        ReviewCommentDraft saved = snapshot(summary);
         assertEquals("DIFF_WITH_CONTEXT", saved.getEvidenceType());
-        assertEquals(visible.getContent(), saved.getCurrentCode());
-        assertEquals(Integer.valueOf(10), saved.getStartLine());
-        assertEquals(Integer.valueOf(11), saved.getEndLine());
+        assertEquals(visible.getContent(), saved.getVerifiedCurrentCode());
+        assertEquals(Integer.valueOf(10), saved.getCodeStartLine());
+        assertEquals(Integer.valueOf(11), saved.getCodeEndLine());
     }
 
     @ParameterizedTest
@@ -210,9 +205,9 @@ class ReviewCommentLocatorTest {
 
         locator.validate(summary, payload);
 
-        CodeReviewCommentCodeSnapshotEntity saved = snapshot(summary, context(additional));
+        ReviewCommentDraft saved = snapshot(summary);
         assertEquals("DIFF_WITH_CONTEXT", saved.getEvidenceType());
-        assertNull(saved.getCurrentCode());
+        assertNull(saved.getVerifiedCurrentCode());
     }
 
     @Test
@@ -231,11 +226,11 @@ class ReviewCommentLocatorTest {
 
         locator.validate(summary, payload);
 
-        CodeReviewCommentCodeSnapshotEntity saved = snapshot(summary, null);
+        ReviewCommentDraft saved = snapshot(summary);
         assertEquals("NEEDS_CONFIRMATION", saved.getEvidenceType());
-        assertEquals("  call();", saved.getCurrentCode());
-        assertEquals(Integer.valueOf(11), saved.getStartLine());
-        assertEquals(Integer.valueOf(11), saved.getEndLine());
+        assertEquals("  call();", saved.getVerifiedCurrentCode());
+        assertEquals(Integer.valueOf(11), saved.getCodeStartLine());
+        assertEquals(Integer.valueOf(11), saved.getCodeEndLine());
     }
 
     private ReviewCodeSnippet snippet(int start, int end, String content) {
@@ -255,16 +250,16 @@ class ReviewCommentLocatorTest {
         return context;
     }
 
-    private CodeReviewCommentCodeSnapshotEntity snapshot(ReviewSummary summary, ReviewExecutionContext context) {
-        ReviewCommentCodeSnapshotMapper snapshots = mock(ReviewCommentCodeSnapshotMapper.class);
-        ReviewResultPersistenceService service = new ReviewResultPersistenceService(
-            mock(ReviewResultStoreMapper.class), mock(ReviewCommentStoreMapper.class), snapshots, null, null, null, null, null);
-        service.persist(1L, "provider", "model", summary, null, context);
-
-        ArgumentCaptor<CodeReviewCommentCodeSnapshotEntity> saved =
-            ArgumentCaptor.forClass(CodeReviewCommentCodeSnapshotEntity.class);
-        verify(snapshots).insert(saved.capture());
-        return saved.getValue();
+    private ReviewCommentDraft snapshot(ReviewSummary summary) {
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            String json = ShadowSnapshot.encode(mapper, summary);
+            ReviewCommentDraft saved = mapper.readValue(json, ReviewSummary.class).getComments().get(0);
+            assertNull(saved.getExistingCode());
+            return saved;
+        } catch (java.io.IOException failure) {
+            throw new AssertionError(failure);
+        }
     }
 
     private void assertUnconfirmed(ReviewSummary summary, ReviewPromptPayload prompt) {

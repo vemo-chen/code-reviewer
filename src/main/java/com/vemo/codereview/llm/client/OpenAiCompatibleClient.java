@@ -32,6 +32,14 @@ public class OpenAiCompatibleClient implements ChatModelClient {
 
     @Override
     public ChatCompletionResponse chatCompletion(ChatCompletionRequest request, LlmRuntimeConfig runtimeConfig) {
+        return send(request, runtimeConfig, false);
+    }
+
+    public ChatCompletionResponse chatCompletionForV1(ChatCompletionRequest request, LlmRuntimeConfig runtimeConfig) {
+        return send(request, runtimeConfig, true);
+    }
+
+    private ChatCompletionResponse send(ChatCompletionRequest request, LlmRuntimeConfig runtimeConfig, boolean formal) {
         try {
             if (log.isDebugEnabled()) {
                 log.debug("llm request summary. model={}, maxTokens={}",
@@ -48,7 +56,8 @@ public class OpenAiCompatibleClient implements ChatModelClient {
 
             try (Response response = okHttpClient.newCall(httpRequest).execute()) {
                 if (!response.isSuccessful()) {
-                    String code = isInputLimit(response) ? "LLM_INPUT_TOO_LARGE" : "LLM_API_ERROR";
+                    String code = formal ? formalErrorCode(response)
+                        : isInputLimit(response) ? "LLM_INPUT_TOO_LARGE" : "LLM_API_ERROR";
                     throw new DomainException(code, "LLM request failed with status " + response.code());
                 }
                 if (response.body() == null) {
@@ -59,6 +68,26 @@ public class OpenAiCompatibleClient implements ChatModelClient {
         } catch (IOException ex) {
             throw new DomainException("LLM_IO_ERROR", "Failed to call LLM provider");
         }
+    }
+
+    // V1 used the full error text for split and compact decisions. Only the classification leaves this client.
+    private String formalErrorCode(Response response) {
+        if (response.code() == 413) return "LLM_INPUT_TOO_LARGE";
+        try {
+            return classifyV1Error(response.body() == null ? null : response.body().string());
+        } catch (IOException unreadable) {
+            return "LLM_API_ERROR";
+        }
+    }
+
+    public static String classifyV1Error(String text) {
+        String message = text == null ? "" : text.toLowerCase(Locale.ROOT);
+        if (message.contains("context") || message.contains("prompt") || message.contains("input")
+            || message.contains("413") || message.contains("requesttoolarge")
+            || message.contains("too large") || message.contains("exceeds maximum")) {
+            return "LLM_INPUT_TOO_LARGE";
+        }
+        return message.contains("token") || message.contains("length") ? "LLM_OUTPUT_TOO_LARGE" : "LLM_API_ERROR";
     }
 
     private boolean isInputLimit(Response response) {

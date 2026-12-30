@@ -38,7 +38,7 @@ git clone https://github.com/your-name/code-reviewer.git
 cd code-reviewer
 ```
 
-启动后端：
+启动后端。默认运行正式 V1 审查，影子审查关闭，原库无需升级。需要对比 V2 时，按[影子审查部署与回滚](docs/ops/shadow-review.md)启用独立的影子表和执行进程。
 
 ```bash
 mvn spring-boot:run
@@ -67,6 +67,7 @@ npm run dev
 ### 文档
 
 - [同仓分支隔离与升级 / Shared repository migration](docs/shared-repository.md)
+- [影子审查、权限与回滚 / Shadow review](docs/ops/shadow-review.md)
 - [GitLab Webhook API](docs/api/gitlab-webhook.md)
 - [Project API](docs/api/projects.md)
 - [Dashboard API](docs/api/dashboard.md)
@@ -119,7 +120,7 @@ git clone https://github.com/your-name/code-reviewer.git
 cd code-reviewer
 ```
 
-Start the backend:
+Start the backend. Formal V1 reviews run by default on the existing schema. Follow the [shadow review guide](docs/ops/shadow-review.md) to opt in to V2 comparisons.
 
 ```bash
 mvn spring-boot:run
@@ -148,6 +149,7 @@ Set `GITLAB_WEBHOOK_URL` to the full callback address reachable by GitLab, endin
 ### Documentation
 
 - [同仓分支隔离与升级 / Shared repository migration](docs/shared-repository.md)
+- [影子审查、权限与回滚 / Shadow review](docs/ops/shadow-review.md)
 - [GitLab Webhook API](docs/api/gitlab-webhook.md)
 - [Project API](docs/api/projects.md)
 - [Dashboard API](docs/api/dashboard.md)

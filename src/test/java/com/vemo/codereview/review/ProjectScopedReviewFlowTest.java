@@ -20,7 +20,10 @@ import com.vemo.codereview.notify.model.ReviewNotificationMetadata;
 import com.vemo.codereview.notify.service.WeComNotificationService;
 import com.vemo.codereview.platform.gitlab.model.GitLabChangesPayload;
 import com.vemo.codereview.platform.gitlab.service.GitLabCommentPublisher;
-import com.vemo.codereview.platform.gitlab.service.GitLabReviewTargetService;
+import com.vemo.codereview.review.engine.ReviewEngineInput;
+import com.vemo.codereview.review.engine.ReviewEngineOutput;
+import com.vemo.codereview.review.engine.v1.V1ReviewEngine;
+import com.vemo.codereview.review.engine.v1.io.V1GitLabReviewTargetService;
 import com.vemo.codereview.project.service.ProjectConfigService;
 import com.vemo.codereview.projecttemplate.service.ProjectTemplateResolverService;
 import com.vemo.codereview.review.entity.CodeReviewCommentEntity;
@@ -40,16 +43,8 @@ import com.vemo.codereview.review.service.ReviewResponseParser;
 import com.vemo.codereview.review.service.ReviewResultPersistenceService;
 import com.vemo.codereview.review.service.ReviewRetryService;
 import com.vemo.codereview.review.service.ReviewRuleService;
-import com.vemo.codereview.review.service.ReviewScoreService;
 import com.vemo.codereview.review.service.ReviewStateService;
-import com.vemo.codereview.review.service.ReviewContextEnrichmentService;
 import com.vemo.codereview.review.service.ReviewTaskWorker;
-import com.vemo.codereview.review.service.ReviewSemanticUnitPlanner;
-import com.vemo.codereview.review.service.ReviewBatchPlanner;
-import com.vemo.codereview.review.service.ReviewBatchExecutor;
-import com.vemo.codereview.review.service.ReviewBatchAggregator;
-import com.vemo.codereview.review.service.ReviewRelatedSourceService;
-import com.vemo.codereview.review.service.ReviewInvestigationService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Arrays;
 import java.util.Collections;
@@ -70,15 +65,13 @@ class ProjectScopedReviewFlowTest {
     @Mock
     private ReviewEventStoreMapper reviewEventStoreMapper;
     @Mock
-    private GitLabReviewTargetService gitLabReviewTargetService;
+    private V1GitLabReviewTargetService gitLabReviewTargetService;
     @Mock
     private PromptBuilderService promptBuilderService;
     @Mock
     private LlmGatewayService llmGatewayService;
     @Mock
     private ReviewResponseParser reviewResponseParser;
-    @Mock
-    private ReviewScoreService reviewScoreService;
     @Mock
     private ReviewResultPersistenceService reviewResultPersistenceService;
     @Mock
@@ -97,29 +90,25 @@ class ProjectScopedReviewFlowTest {
     private ProjectTemplateResolverService projectTemplateResolverService;
     @Mock
     private ReviewRuleService reviewRuleService;
-    @Mock
-    private ReviewContextEnrichmentService reviewContextEnrichmentService;
     @Mock private LlmConfigResolverService llmConfigResolverService;
-    @Mock private ReviewSemanticUnitPlanner reviewSemanticUnitPlanner;
-    @Mock private ReviewBatchPlanner reviewBatchPlanner;
-    @Mock private ReviewBatchExecutor reviewBatchExecutor;
-    @Mock private ReviewBatchAggregator reviewBatchAggregator;
-    @Mock private ReviewRelatedSourceService relatedSources;
-    @Mock private ReviewInvestigationService investigations;
 
     private ReviewTaskWorker reviewTaskWorker;
 
     @BeforeEach
     void setUp() {
-        when(reviewStateService.claimTaskRunning(anyLong(), anyString())).thenReturn(true);
+        org.mockito.Mockito.lenient().when(reviewStateService.claimTaskRunning(anyLong(), anyString())).thenReturn(true);
+        V1ReviewEngine engine = org.mockito.Mockito.mock(V1ReviewEngine.class);
+        org.mockito.Mockito.lenient().when(engine.changes()).thenReturn(gitLabReviewTargetService);
+        org.mockito.Mockito.lenient().when(engine.execute(any())).thenAnswer(invocation -> {
+            ReviewEngineInput input = invocation.getArgument(0);
+            ReviewPromptPayload prompt = promptBuilderService.build(input.getContext());
+            ChatCompletionResponse response = llmGatewayService.review(input.getContext().getProjectId(), prompt);
+            return ReviewEngineOutput.single(reviewResponseParser.parse(response), response);
+        });
         reviewTaskWorker = new ReviewTaskWorker(
             reviewTaskStoreMapper,
             reviewEventStoreMapper,
-            gitLabReviewTargetService,
-            promptBuilderService,
-            llmGatewayService,
-            reviewResponseParser,
-            reviewScoreService,
+            engine,
             reviewResultPersistenceService,
             gitLabCommentPublisher,
             reviewRetryService,
@@ -130,15 +119,8 @@ class ProjectScopedReviewFlowTest {
             new com.vemo.codereview.project.service.ProjectBranchReviewPolicy(),
             projectTemplateResolverService,
             reviewRuleService,
-            reviewContextEnrichmentService,
             new ObjectMapper(),
-            llmConfigResolverService,
-            reviewSemanticUnitPlanner,
-            reviewBatchPlanner,
-            reviewBatchExecutor,
-            reviewBatchAggregator,
-            relatedSources,
-            investigations
+            llmConfigResolverService
         );
     }
 
@@ -218,7 +200,7 @@ class ProjectScopedReviewFlowTest {
 
         org.junit.jupiter.api.Assertions.assertNull(reviewTaskWorker.process(1L));
         verify(reviewStateService).cancelStale(eq(1L), anyString());
-        org.mockito.Mockito.verifyNoInteractions(reviewContextEnrichmentService, llmConfigResolverService,
+        org.mockito.Mockito.verifyNoInteractions(promptBuilderService, llmConfigResolverService,
             llmGatewayService, reviewResultPersistenceService, gitLabCommentPublisher, weComNotificationService);
     }
 
@@ -310,9 +292,6 @@ class ProjectScopedReviewFlowTest {
         ChatCompletionResponse response = new ChatCompletionResponse();
         response.setModel("deepseek-chat");
         ReviewSummary reviewSummary = buildReviewSummary();
-        reviewSummary.getComments().get(0).setEvidenceType("NEEDS_CONFIRMATION");
-        CodeReviewCommentEntity pending = new CodeReviewCommentEntity();
-        pending.setCommentHash("hash");
         CodeReviewResultEntity resultEntity = buildResultEntity(9005L);
 
         when(reviewTaskStoreMapper.selectById(1L)).thenReturn(task);
@@ -340,7 +319,7 @@ class ProjectScopedReviewFlowTest {
             eq(response),
             any(ReviewExecutionContext.class)))
             .thenReturn(completed(resultEntity));
-        when(reviewCommentStoreMapper.selectList(any())).thenReturn(Collections.singletonList(pending));
+        when(reviewCommentStoreMapper.selectList(any())).thenReturn(Collections.<CodeReviewCommentEntity>emptyList());
         doThrow(new RuntimeException("gitlab timeout")).when(gitLabCommentPublisher).publishMergeRequest(
             "http://gitlab.example.com/group/subgroup/mas-core",
             1001L,
@@ -503,6 +482,16 @@ class ProjectScopedReviewFlowTest {
         verify(weComNotificationService).notifyReviewResult(eq(2001L), metadata.capture(), any(), any(), eq("mock"));
         assertEquals("feature/foo", metadata.getValue().getSubmitBranch());
         verify(gitLabReviewTargetService, never()).getCommitChanges(any(), anyLong(), any(), any(), any());
+    }
+
+    @Test
+    void skipsStaleClaimBeforeLoadingEvent() {
+        CodeReviewTaskEntity task = buildTask();
+        task.setStatus("RUNNING");
+        task.setExecutionToken("current");
+        when(reviewTaskStoreMapper.selectById(1L)).thenReturn(task);
+        org.junit.jupiter.api.Assertions.assertNull(reviewTaskWorker.processClaimed(1L, "stale"));
+        org.mockito.Mockito.verifyNoInteractions(reviewEventStoreMapper, projectConfigService, gitLabReviewTargetService);
     }
 
     private CodeReviewTaskEntity buildTask() {

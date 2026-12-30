@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from "vue-router";
 import { useAuthStore } from "../stores/auth";
+import { useShadowAccess } from "../stores/shadowAccess";
 import AdminLayout from "../layouts/AdminLayout.vue";
 import LoginView from "../views/login/LoginView.vue";
 import RegisterView from "../views/login/RegisterView.vue";
@@ -61,6 +62,12 @@ const router = createRouter({
           meta: { title: "审查记录" }
         },
         {
+          path: "shadow",
+          name: "shadow",
+          component: () => import("../views/shadow/ShadowReviewView.vue"),
+          meta: { title: "影子审查" }
+        },
+        {
           path: "users",
           name: "users",
           component: UserListView,
@@ -93,6 +100,10 @@ router.beforeEach(async (to) => {
 
   if (!authStore.isLoggedIn) {
     return { name: "login", query: { redirect: to.fullPath } };
+  }
+
+  if (to.name === "shadow" && !await useShadowAccess().refresh()) {
+    return { name: "dashboard" };
   }
 
   if (to.meta.adminOnly && !authStore.isAdmin) {

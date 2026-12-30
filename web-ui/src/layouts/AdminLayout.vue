@@ -122,7 +122,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, markRaw, reactive, ref } from "vue";
+import { computed, markRaw, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import type { Component } from "vue";
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import { storeToRefs } from "pinia";
@@ -131,6 +131,7 @@ import {
   DataBoard,
   Document,
   FolderOpened,
+  Files,
   Operation,
   QuestionFilled,
   User
@@ -145,6 +146,7 @@ import {
 } from "../api/auth";
 import type { AuthProfile } from "../api/auth";
 import { useAuthStore } from "../stores/auth";
+import { useShadowAccess } from "../stores/shadowAccess";
 import brandLogo from "../assets/images/code-reviewer-logo.png";
 
 interface NavItem {
@@ -198,10 +200,30 @@ const navItems: NavItem[] = [
   { path: "/llm-models", label: "大模型管理", icon: markRaw(Operation) },
   { path: "/projects", label: "项目管理", icon: markRaw(FolderOpened) },
   { path: "/reviews", label: "审查记录", icon: markRaw(Document) },
+  { path: "/shadow", label: "影子审查", icon: markRaw(Files) },
   { path: "/users", label: "用户管理", icon: markRaw(User), adminOnly: true }
 ];
 
-const visibleNavItems = computed(() => navItems.filter((item) => !item.adminOnly || isAdmin.value));
+const shadow = useShadowAccess();
+const visibleNavItems = computed(() => navItems.filter(item =>
+  (!item.adminOnly || isAdmin.value) && (item.path !== "/shadow" || shadow.visible)));
+
+function clearOtherSession(event: StorageEvent) {
+  if (event.key === "code-reviewer-token" || event.key === null) shadow.clear();
+}
+
+onMounted(() => {
+  if (route.name !== "shadow") void shadow.refresh();
+  window.addEventListener("storage", clearOtherSession);
+  window.addEventListener("focus", shadow.refresh);
+});
+onUnmounted(() => {
+  window.removeEventListener("storage", clearOtherSession);
+  window.removeEventListener("focus", shadow.refresh);
+});
+watch(() => shadow.visible, visible => {
+  if (!visible && route.name === "shadow" && authStore.isLoggedIn) void router.replace("/dashboard");
+});
 
 const usernameInitial = computed(() => {
   const value = (displayName.value || username.value || "U").trim();

@@ -7,6 +7,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.vemo.codereview.CodeReviewerApplication;
+import com.vemo.codereview.review.entity.CodeReviewCommentCodeSnapshotEntity;
+import com.vemo.codereview.review.mapper.ReviewCommentCodeSnapshotMapper;
+import com.vemo.codereview.review.model.ReviewCodeSnippet;
+import com.vemo.codereview.review.model.ReviewExecutionContext;
+import com.vemo.codereview.review.model.ReviewFileContext;
 import com.vemo.codereview.llm.model.ChatCompletionResponse;
 import com.vemo.codereview.review.entity.CodeReviewCommentEntity;
 import com.vemo.codereview.review.entity.CodeReviewEventEntity;
@@ -330,6 +335,35 @@ class ReviewResultPersistenceServiceTest {
         assertEquals(result.getId(), savedComment.getResultId());
         assertEquals("HIGH", savedComment.getSeverity());
         assertEquals("hash-1", savedComment.getCommentHash());
+    }
+
+    @Autowired
+    private ReviewCommentCodeSnapshotMapper snapshots;
+
+    @Test
+    void formalReviewKeepsOriginalSurroundingSnippet() {
+        ReviewSummary summary = buildSummary(80, 0, 80, "test", "brief", "LOW", "reason", "snap", "test");
+        ReviewCommentDraft draft = summary.getComments().get(0);
+        draft.setEvidenceType("DIFF_ONLY");
+        ReviewCodeSnippet snippet = new ReviewCodeSnippet();
+        snippet.setStartLine(19);
+        snippet.setEndLine(24);
+        snippet.setContent("context");
+        ReviewFileContext file = new ReviewFileContext();
+        file.setRef("head");
+        file.setFilePath(draft.getFilePath());
+        file.setSnippets(Collections.singletonList(snippet));
+        ReviewExecutionContext context = new ReviewExecutionContext();
+        context.setFileContexts(Collections.singletonList(file));
+        CodeReviewResultEntity result = reviewResultPersistenceService.persist(105L, "test", "model", summary, null, context);
+        CodeReviewCommentEntity comment = codeReviewCommentMapper.selectOne(
+            new QueryWrapper<CodeReviewCommentEntity>().eq("result_id", result.getId()));
+        CodeReviewCommentCodeSnapshotEntity snapshot = snapshots.selectOne(
+            new QueryWrapper<CodeReviewCommentCodeSnapshotEntity>().eq("comment_id", comment.getId()));
+        assertEquals("head", snapshot.getRef());
+        assertEquals("context", snapshot.getCurrentCode());
+        assertEquals(Integer.valueOf(19), snapshot.getStartLine());
+        assertEquals(Integer.valueOf(24), snapshot.getEndLine());
     }
 
     @Test

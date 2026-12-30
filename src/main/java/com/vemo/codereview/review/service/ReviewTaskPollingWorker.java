@@ -11,10 +11,12 @@ import javax.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 @Slf4j
 @Service
+@ConditionalOnProperty(name = "code-reviewer.app.instance-role", havingValue = "PLATFORM", matchIfMissing = true)
 public class ReviewTaskPollingWorker implements SmartInitializingSingleton {
 
     private final ReviewRetryService reviewRetryService;
