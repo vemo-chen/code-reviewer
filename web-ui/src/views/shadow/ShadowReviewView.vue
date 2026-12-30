@@ -1,42 +1,50 @@
 <template>
-  <section v-if="access.visible" :key="access.scope" class="shadow-page">
-    <header class="shadow-top">
-      <div>
-        <h1>影子审查</h1>
-        <p class="hint">正式审查完成后，抽样运行 V2。影子结果仅供对比，不回写代码平台或发送通知。</p>
-      </div>
-      <el-button :icon="Refresh" :loading="refreshing" @click="refresh">刷新</el-button>
-    </header>
-    <nav class="shadow-tabs" aria-label="影子审查视图">
-      <button v-for="item in tabs" :key="item" type="button"
-              :aria-pressed="tab === item" @click="tab = item">{{ item }}</button>
-    </nav>
-    <ShadowSettings v-if="tab === '灰度配置' && access.admin" :key="refreshId" />
-    <template v-else>
-      <form class="shadow-filters" @submit.prevent="search">
-        <el-select v-model="projectId" aria-label="项目" placeholder="全部项目" filterable clearable>
-          <el-option v-for="p in access.projects" :key="p.projectId" :value="p.projectId" :label="p.projectName" />
-        </el-select>
-        <template v-if="tab === '审查对比'">
-          <el-select v-model="status" aria-label="影子状态" placeholder="全部状态" clearable>
-            <el-option v-for="(label, key) in statusText" :key="key" :value="key" :label="label" />
-          </el-select>
-          <el-input v-model.trim="keyword" maxlength="128" placeholder="标题、提交、分支或提交人" aria-label="关键词" clearable />
+  <section v-if="access.visible" :key="access.scope" class="list-page shadow-page" aria-label="影子审查">
+    <el-tabs v-model="tab" class="page-tabs">
+      <el-tab-pane v-for="item in tabs" :key="item" :label="item" :name="item">
+        <template v-if="tab === item">
+          <ShadowSettings v-if="item === '灰度配置' && access.admin" :key="refreshId" />
+          <template v-else>
+            <section class="query-panel">
+              <el-form inline @submit.prevent="search">
+                <el-form-item>
+                  <el-select v-model="projectId" aria-label="项目" placeholder="选择项目" filterable clearable>
+                    <el-option v-for="p in access.projects" :key="p.projectId" :value="p.projectId" :label="p.projectName" />
+                  </el-select>
+                </el-form-item>
+                <template v-if="item === '审查对比'">
+                  <el-form-item>
+                    <el-select v-model="status" aria-label="影子状态" placeholder="影子状态" clearable>
+                      <el-option v-for="(label, key) in statusText" :key="key" :value="key" :label="label" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item class="keyword">
+                    <el-input v-model.trim="keyword" maxlength="128" placeholder="标题、提交、分支或提交人" aria-label="关键词" clearable />
+                  </el-form-item>
+                </template>
+                <el-form-item class="date-fields">
+                  <el-date-picker v-model="startDate" type="date" value-format="YYYY-MM-DD" placeholder="开始日期"
+                                  aria-label="创建开始日期" :disabled-date="(day: Date) => outsideRange(day, undefined, endDate)" />
+                  <span>至</span>
+                  <el-date-picker v-model="endDate" type="date" value-format="YYYY-MM-DD" placeholder="结束日期"
+                                  aria-label="创建结束日期" :disabled-date="(day: Date) => outsideRange(day, startDate)" />
+                </el-form-item>
+                <el-form-item class="actions">
+                  <el-button type="warning" native-type="submit">查询</el-button>
+                  <el-button @click="reset">重置</el-button>
+                </el-form-item>
+              </el-form>
+              <p v-if="!access.admin" class="hint">仅显示你负责的项目在本轮灰度中的审查结果。</p>
+            </section>
+            <ShadowComparisons v-if="item === '审查对比'" :key="refreshId" :filters="filters" />
+            <ShadowAnalysis v-else :key="refreshId" :filters="dateFilter" />
+          </template>
         </template>
-        <div class="date-fields">
-          <span>创建日期</span>
-          <input v-model="startDate" aria-label="开始日期" type="date" min="1000-01-01" :max="endDate || '9998-12-31'" />
-          至
-          <input v-model="endDate" aria-label="结束日期" type="date" :min="startDate || '1000-01-01'" max="9998-12-31" />
-        </div>
-        <div>
-          <el-button type="warning" native-type="submit">查询</el-button>
-          <el-button @click="reset">重置</el-button>
-        </div>
-      </form>
-      <ShadowComparisons v-if="tab === '审查对比'" :key="refreshId" :filters="filters" />
-      <ShadowAnalysis v-else :key="refreshId" :filters="dateFilter" />
-    </template>
+      </el-tab-pane>
+    </el-tabs>
+    <el-button class="refresh" :icon="Refresh" :loading="refreshing" aria-label="刷新" title="刷新" @click="refresh">
+      <span>刷新</span>
+    </el-button>
   </section>
 </template>
 
@@ -65,6 +73,12 @@ const dateFilter = computed(() => {
 });
 const refreshing = ref(false);
 const refreshId = ref(0);
+
+function outsideRange(day: Date, start?: string, end?: string) {
+  return day.getFullYear() < 1000 || day.getFullYear() > 9998
+    || (!!start && day < new Date(start + "T00:00:00"))
+    || (!!end && day > new Date(end + "T00:00:00"));
+}
 
 function search() {
   filters.value = {
@@ -113,71 +127,56 @@ watch(tab, () => {
 
 <style>
 .shadow-page {
-  --muted: #766d63;
-  --line: #ebe9e1;
+  --muted: rgba(86, 67, 52, 0.74);
   --formal: #22685e;
-  --shadow: #985200;
-  --el-color-primary: var(--cr-primary-deep);
+  --shadow: var(--cr-primary-deep);
+  --el-color-primary: var(--cr-primary);
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 18px;
+  padding: 0 6px;
   font-size: 14px;
   font-variant-numeric: tabular-nums;
 }
-.shadow-page :is(h1,h2,h3,p) { margin: 0; }
-.shadow-page h1 { font-size: 24px; }
+.shadow-page :is(h2, h3, p) { margin: 0; }
 .shadow-page h2 { font-size: 16px; }
 .shadow-page h3 { font-size: 14px; }
 .shadow-page .hint { color: var(--muted); font-size: 13px; line-height: 1.6; }
-.shadow-top, .shadow-page .between { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.shadow-top p { margin-top: 5px; }
-.shadow-tabs { display: flex; gap: 28px; border-bottom: 1px solid var(--line); }
-.shadow-tabs button {
-  background: transparent;
-  color: var(--cr-text-soft);
-  font-weight: 600;
-  padding: 4px 0 12px;
-  border: 0;
-  border-bottom: 3px solid transparent;
-  cursor: pointer;
-}
-.shadow-tabs button:hover, .shadow-tabs button[aria-pressed=true] { color: var(--shadow); border-color: var(--cr-primary); }
-.shadow-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 16px;
-  border-radius: 8px;
-  background: var(--cr-surface-low);
-}
-.shadow-filters .el-select { flex: 1 1 135px; min-width: 0; }
-.shadow-filters .el-input { flex: 2 1 220px; min-width: 0; }
-.shadow-filters .date-fields { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--cr-text-soft); }
-.shadow-filters input[type=date] {
-  flex: 1;
-  min-width: 0;
-  height: 32px;
-  background: white;
-  border: 1px solid #dcdfe6;
-  border-radius: 4px;
-  padding: 0 6px;
-  color: var(--cr-text-soft);
-}
-.shadow-page .paper {
-  border-radius: 10px;
-  padding: 20px;
-  background: white;
-  border: 1px solid var(--line);
+.shadow-page .between { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.shadow-page .page-tabs { min-width: 0; }
+.shadow-page .page-tabs > .el-tabs__header { margin: 0 0 18px; }
+.shadow-page .page-tabs > .el-tabs__header .el-tabs__nav-wrap { padding-right: 92px; }
+.shadow-page .page-tabs .el-tabs__nav-wrap::after { background: rgba(231, 223, 214, 0.82); }
+.shadow-page .page-tabs .el-tabs__item { height: 42px; color: var(--cr-text-soft); font-size: 15px; font-weight: 700; }
+.shadow-page .page-tabs .el-tabs__item.is-active { color: var(--cr-primary); }
+.shadow-page .refresh { position: absolute; top: 0; right: 6px; }
+.shadow-page .el-tab-pane { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.shadow-page .query-panel, .shadow-page .table-panel {
+  padding: 20px 22px;
+  border-radius: 16px;
+  background: var(--cr-surface-paper);
   box-shadow: var(--cr-shadow-card);
+  min-width: 0;
   overflow-wrap: anywhere;
 }
+.shadow-page .query-panel .el-form { display: flex; flex-wrap: wrap; gap: 12px 16px; }
+.shadow-page .query-panel .el-form-item { width: 164px; margin: 0; }
+.shadow-page .query-panel .el-form-item__content { min-width: 0; }
+.shadow-page .query-panel .keyword { width: 222px; }
+.shadow-page .query-panel .date-fields { width: 316px; }
+.shadow-page .date-fields .el-form-item__content { gap: 8px; flex-wrap: nowrap; color: var(--cr-text-soft); }
+.shadow-page .date-fields .el-date-editor { flex: 1; width: 0; min-width: 0; }
+.shadow-page .query-panel .actions { width: auto; }
+.shadow-page .query-panel .hint { margin-top: 12px; }
 .shadow-page .state {
-  min-height: 200px;
+  min-height: 120px;
   display: flex;
   justify-content: center;
   align-items: center;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+  text-align: center;
+  line-height: 1.6;
   color: var(--muted);
 }
 .shadow-page .formal { color: var(--formal); }
@@ -185,69 +184,61 @@ watch(tab, () => {
 .shadow-page .badge {
   display: inline-flex;
   align-items: center;
+  padding: 0 7px;
+  border: 1px solid #e9ebec;
+  border-radius: 4px;
+  background: white;
+  color: #606266;
   font-size: 12px;
-  font-weight: 600;
-  background: var(--cr-surface-low);
-  color: var(--muted);
-  padding: 4px 9px;
-  border-radius: 6px;
+  line-height: 20px;
+  font-weight: 500;
   white-space: nowrap;
 }
-.shadow-page .badge.SUCCESS { background: #e2f4ed; color: #196454; }
-.shadow-page .badge.FAILED { background: #fcebea; color: #ac3628; }
-.shadow-page .badge.RUNNING, .shadow-page .badge.PENDING { background: #fff3de; color: var(--shadow); }
-.shadow-page .shadow-action {
-  background: transparent;
-  color: var(--shadow);
-  padding: 6px 0;
-  border: 0;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  text-align: left;
-}
-.shadow-page .shadow-action:hover { text-decoration: underline; }
-.shadow-page .rows { margin-top: 14px; }
-.shadow-page .row {
-  display: grid;
-  gap: 14px;
-  align-items: center;
-  padding: 16px 10px;
-  border-bottom: 1px solid var(--line);
-}
-.shadow-page .row.head {
-  padding: 12px 10px;
-  border: none;
-  border-radius: 6px;
-  background: var(--cr-surface-low);
+.shadow-page .badge.SUCCESS { color: #389e0d; border-color: #b7eb8f; background: #f6ffed; }
+.shadow-page .badge.FAILED { color: #b32222; border-color: #ffccc7; background: #fff2f0; }
+.shadow-page .badge.RUNNING { color: #0958d9; border-color: #91caff; background: #e6f4ff; }
+.shadow-page .table-action.el-button.is-link {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid #e9ebec;
+  border-radius: 4px;
+  background: white;
+  color: #303133;
   font-size: 12px;
-  font-weight: 600;
-  color: var(--cr-text-soft);
+  font-weight: 500;
 }
-.shadow-page .row:last-child { border-bottom: 0; }
-.shadow-page .mobile-label { display: none; }
-.shadow-page .pagination { margin-top: 16px; justify-content: flex-end; }
-@media (max-width: 840px), (min-width: 1081px) and (max-width: 1160px) {
-  .shadow-page .row.head { display: none; }
-  .shadow-page .mobile-label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 5px; }
-  .shadow-page .row { padding: 16px 0; gap: 12px; }
+.shadow-page .table-action.el-button.is-link:is(:hover, :focus-visible) {
+  border-color: var(--cr-primary);
+  background: rgba(255, 140, 0, 0.06);
+  color: var(--cr-primary);
+}
+.shadow-page .el-table .hint { display: block; font-size: 12px; }
+@media (min-width: 721px) and (max-width: 1060px), (min-width: 1081px) and (max-width: 1359px) {
+  .shadow-page .el-table .cell { padding-inline: 6px; font-size: 13px; }
+}
+@media (min-width: 1360px) and (max-width: 1439px) {
+  .shadow-page .query-panel .el-form { column-gap: 10px; }
+  .shadow-page .query-panel .el-form-item:not(.actions, .keyword, .date-fields) { width: 146px; }
+  .shadow-page .query-panel .keyword { width: 208px; }
+  .shadow-page .query-panel .date-fields { width: 300px; }
+}
+@media (max-width: 1080px) {
+  .shadow-page { padding: 0; }
+  .shadow-page .refresh { right: 0; }
 }
 @media (max-width: 720px) {
   .body-shell:has(.shadow-page) .nav-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .body-shell:has(.shadow-page) .nav-item { padding: 8px 0; justify-content: center; font-size: 13px; }
-}
-@media (max-width: 600px) {
-  .shadow-page { gap: 12px; }
-  .shadow-top { align-items: flex-start; }
-  .shadow-page h1 { font-size: 21px; }
-  .shadow-top p { font-size: 12px; }
-  .shadow-tabs { gap: 22px; }
-  .shadow-filters { padding: 10px; gap: 8px; }
-  .shadow-filters .el-select { flex-basis: 40%; }
-  .shadow-filters .date-fields { width: 100%; flex-wrap: wrap; }
-  .shadow-filters .date-fields span { width: 100%; }
-  .shadow-filters input[type=date] { width: 0; padding: 0 2px; font-size: 12px; }
-  .shadow-page .paper { padding: 14px; }
-  .shadow-page .pagination { justify-content: center; }
+  .body-shell:has(.shadow-page) .nav-item { padding: 8px 0; justify-content: center; font-size: 13px; gap: 4px; }
+  .shadow-page .page-tabs > .el-tabs__header .el-tabs__nav-wrap { padding-right: 42px; }
+  .shadow-page .page-tabs .el-tabs__item { padding-inline: 10px; font-size: 14px; }
+  .shadow-page .refresh { padding: 8px; }
+  .shadow-page .refresh > span { display: none; }
+  .shadow-page .query-panel, .shadow-page .table-panel { padding: 14px; }
+  .shadow-page .query-panel .el-form { gap: 10px; }
+  .shadow-page .query-panel .el-form-item { width: calc(50% - 5px); flex-grow: 1; }
+  .shadow-page .query-panel :is(.keyword, .date-fields) { width: 100%; }
+  .shadow-page .date-fields .el-input__wrapper { padding-inline: 6px; }
+  .shadow-page .date-fields .el-input__prefix-inner > .el-icon { margin-right: 4px; }
+  .shadow-page .table-action.el-button.is-link { min-height: 30px; }
 }
 </style>

@@ -1,38 +1,74 @@
 <template>
-  <section v-if="access.admin" class="paper">
-    <div class="between settings">
-      <h2>灰度配置</h2>
-      <el-input v-model.trim="query" placeholder="搜索项目或负责人" aria-label="搜索项目或负责人" clearable />
-    </div>
-    <p class="hint">启用后，项目 Owner 可查看本轮对比和效果分析。影子审查会额外消耗模型额度。</p>
-    <div v-if="loading" class="state" role="status">正在加载灰度配置…</div>
-    <div v-else-if="failed" class="state" role="alert">
-      灰度配置加载失败
-      <el-button @click="load">重试</el-button>
-    </div>
-    <div v-else-if="!results.length" class="state">{{ query ? '没有匹配的项目' : '暂无可配置的项目' }}</div>
-    <div v-else class="rows">
-      <div class="row head">
-        <span>项目与负责人</span><span>影子审查</span><span>抽样比例</span><span>轮次</span><span>启用时间</span>
+  <template v-if="access.admin">
+    <section class="query-panel">
+      <el-form inline @submit.prevent>
+        <el-form-item class="keyword">
+          <el-input v-model.trim="query" placeholder="搜索项目或负责人" aria-label="搜索项目或负责人" clearable />
+        </el-form-item>
+        <el-form-item>
+          <el-select v-model="enabledFilter" placeholder="启用状态" aria-label="影子审查状态" clearable>
+            <el-option label="已启用" :value="true" />
+            <el-option label="未启用" :value="false" />
+          </el-select>
+        </el-form-item>
+        <el-form-item class="actions">
+          <el-button @click="query = ''; enabledFilter = undefined">重置</el-button>
+        </el-form-item>
+      </el-form>
+      <p class="hint">V2 对已完成的正式审查按比例抽样，会额外消耗模型额度。项目 Owner 可查看本轮结果。影子审查不回写代码平台，也不发送通知。</p>
+    </section>
+    <section class="table-panel" :aria-busy="loading">
+      <div v-if="failed" class="state" role="alert">
+        灰度配置加载失败
+        <el-button @click="load">重试</el-button>
       </div>
-      <div v-for="project in page" :key="project.projectId" class="row">
-        <div class="name">
-          <strong>{{ project.projectName }}</strong>
-          <span v-if="project.active === false" class="hint">（项目已停用）</span>
-          <p class="hint">负责人　{{ project.ownerName || '—' }}</p>
-        </div>
-        <div><span :class="['badge', { SUCCESS: project.enabled }]">{{ project.enabled ? '已启用' : '未启用' }}</span></div>
-        <span><span class="mobile-label">抽样比例</span>{{ project.enabled ? project.sampleRate + '%' : '—' }}</span>
-        <span><span class="mobile-label">轮次</span>{{ project.roundNo || '—' }}</span>
-        <span class="date"><span class="mobile-label">启用时间</span>{{ project.enabledAt || '—' }}</span>
-        <button v-if="project.active !== false || project.enabled" type="button"
-                class="shadow-action" :aria-label="'配置 ' + project.projectName" @click="edit(project)">
-          {{ project.active === false ? '停用' : '配置' }}
-        </button>
-      </div>
-      <el-pagination v-if="results.length > pageSize" v-model:current-page="pageNo" class="pagination"
-                     layout="prev, pager, next" :pager-count="5" :total="results.length" :page-size="pageSize" size="small" />
-    </div>
+      <template v-else>
+        <el-table v-loading="loading" :data="page" stripe row-key="projectId" element-loading-text="正在加载灰度配置"
+                  :empty-text="query || enabledFilter != null ? '没有匹配的项目' : '暂无可配置的项目'">
+          <el-table-column label="项目名称" :min-width="compact ? 152 : 130">
+            <template #default="{ row }">
+              {{ row.projectName }}
+              <span v-if="row.active === false" class="hint">项目已停用</span>
+              <template v-if="compact">
+                <span class="hint">负责人　{{ row.ownerName || '—' }}</span>
+                <span :class="['badge', { SUCCESS: row.enabled }]">{{ row.enabled ? '已启用' : '未启用' }}</span>
+                <span v-if="row.enabled" class="hint">抽样比例 {{ row.sampleRate }}%</span>
+                <span v-if="row.roundNo" class="hint">第 {{ row.roundNo }} 轮</span>
+                <span v-if="row.enabledAt" class="hint">启用时间 {{ row.enabledAt }}</span>
+              </template>
+            </template>
+          </el-table-column>
+          <template v-if="!compact">
+            <el-table-column label="负责人" min-width="81">
+              <template #default="{ row }">{{ row.ownerName || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="影子审查" min-width="82">
+              <template #default="{ row }">
+                <span :class="['badge', { SUCCESS: row.enabled }]">{{ row.enabled ? '已启用' : '未启用' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="抽样比例" min-width="76">
+              <template #default="{ row }">{{ row.enabled ? row.sampleRate + '%' : '—' }}</template>
+            </el-table-column>
+            <el-table-column label="轮次" min-width="60">
+              <template #default="{ row }">{{ row.roundNo || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="启用时间" min-width="135">
+              <template #default="{ row }">{{ row.enabledAt || '—' }}</template>
+            </el-table-column>
+          </template>
+          <el-table-column label="操作" width="76" fixed="right">
+            <template #default="{ row }">
+              <el-button v-if="row.active !== false || row.enabled" link class="table-action"
+                         :aria-label="(row.active === false ? '停用 ' : '配置 ') + row.projectName" @click="edit(row)">
+                {{ row.active === false ? '停用' : '配置' }}
+              </el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <ShadowPagination v-if="data" v-model:page="pageNo" v-model:size="pageSize" :total="results.length" />
+      </template>
+    </section>
     <el-dialog v-model="open" title="配置影子审查" width="min(450px, 92vw)" destroy-on-close
                :close-on-click-modal="false" :close-on-press-escape="!saving" :show-close="!saving">
       <form v-if="selected" class="config" @submit.prevent="save">
@@ -54,13 +90,13 @@
         <p v-if="saveError" role="alert" class="warning">配置保存失败，请刷新后重试。</p>
         <div class="actions">
           <el-button :disabled="saving" @click="open = false">取消</el-button>
-          <el-button :type="enabled ? 'warning' : 'danger'" native-type="submit" :loading="saving" :disabled="!canSave">
+          <el-button :type="!enabled && selected.enabled ? 'danger' : 'warning'" native-type="submit" :loading="saving" :disabled="!canSave">
             {{ !enabled && selected.enabled ? '确认停用' : '保存' }}
           </el-button>
         </div>
       </form>
     </el-dialog>
-  </section>
+  </template>
 </template>
 
 <script setup lang="ts">
@@ -69,17 +105,22 @@ import { isAxiosError } from "axios";
 import { ElMessage } from "element-plus";
 import { fetchShadowProjects, saveShadowProject, type ShadowProject } from "../../api/shadow";
 import { useShadowAccess } from "../../stores/shadowAccess";
+import { useCompactActions } from "../useCompactActions";
+import ShadowPagination from "./ShadowPagination.vue";
 import { validRate } from "./display";
 import { useShadowResource } from "./useShadowResource";
 
 const access = useShadowAccess();
 const { data, loading, failed, load } = useShadowResource(fetchShadowProjects);
+const compact = useCompactActions();
 const query = ref("");
+const enabledFilter = ref<boolean>();
 const pageNo = ref(1);
-const pageSize = 12;
+const pageSize = ref(10);
 const results = computed(() => (data.value || []).filter(p =>
-  [p.projectName, p.ownerName].some(value => value?.toLowerCase().includes(query.value.toLowerCase()))));
-const page = computed(() => results.value.slice((pageNo.value - 1) * pageSize, pageNo.value * pageSize));
+  (enabledFilter.value == null || p.enabled === enabledFilter.value)
+  && [p.projectName, p.ownerName].some(value => value?.toLowerCase().includes(query.value.toLowerCase()))));
+const page = computed(() => results.value.slice((pageNo.value - 1) * pageSize.value, pageNo.value * pageSize.value));
 const selected = ref<ShadowProject>();
 const open = ref(false);
 const saving = ref(false);
@@ -120,23 +161,16 @@ async function save() {
   }
 }
 
-watch(query, () => { pageNo.value = 1; });
+watch([query, enabledFilter], () => { pageNo.value = 1; });
+watch(data, projects => {
+  if (projects) pageNo.value = Math.min(pageNo.value, Math.max(1, Math.ceil(results.value.length / pageSize.value)));
+});
 if (access.admin) void load();
 </script>
 
 <style scoped>
-.settings { margin-bottom: 10px; }
-.settings .el-input { width: min(56%, 260px); }
-.row { grid-template-columns: minmax(0,1fr) 90px 90px 60px 160px 40px; }
-.date { font-size: 13px; }
 .config { display: grid; gap: 18px; overflow-wrap: anywhere; }
 .config .actions { display: flex; justify-content: flex-end; }
 .warning { color: #ad3c22; line-height: 1.6; }
 .config .el-input-number { max-width: 54%; }
-@media (max-width: 840px), (min-width: 1081px) and (max-width: 1160px) {
-  .row { grid-template-columns: minmax(0, 1fr) auto auto; }
-  .date { grid-column: span 2; }
-  .name { grid-column: 1 / -1; }
-  .shadow-action { justify-self: end; }
-}
 </style>

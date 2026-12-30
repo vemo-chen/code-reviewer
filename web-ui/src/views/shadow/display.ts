@@ -1,4 +1,4 @@
-import type { ShadowStatus } from "../../api/shadow";
+import type { Comparison, ShadowStatus } from "../../api/shadow";
 
 export const statusText: Record<ShadowStatus, string> = {
   PENDING: "待执行",
@@ -28,4 +28,16 @@ export function differenceLabel(original: number | null, shadow: number | null) 
 
 export function validRate(value: number | null | undefined): value is number {
   return value != null && Number.isInteger(value) && value >= 1 && value <= 100;
+}
+
+export function result(issues: number | null, score: number | null) {
+  const count = issues == null ? "—" : number(issues) + " 项";
+  return score == null ? count : count + " / " + number(score) + " 分";
+}
+
+export function distribution(row: Comparison) {
+  if (row.errorMessage || row.status !== "SUCCESS") return row.errorMessage || "暂无对比";
+  const groups = ["共同 " + number(row.commonCount), "仅 V1 " + number(row.originalOnlyCount), "仅 V2 " + number(row.shadowOnlyCount)];
+  if (row.pendingCount) groups.push("待确认 " + number(row.pendingCount));
+  return groups.join(" · ");
 }

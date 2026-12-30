@@ -1,56 +1,71 @@
 <template>
-  <section class="paper" :aria-busy="loading">
-    <div class="between">
-      <h2>审查对比</h2>
-      <span v-if="data" class="hint">共 {{ number(data.total) }} 条</span>
-    </div>
-    <div v-if="loading" class="state" role="status">正在加载审查对比…</div>
-    <div v-else-if="failed" class="state" role="alert">
+  <section class="table-panel" :aria-busy="loading">
+    <div v-if="failed" class="state" role="alert">
       审查对比加载失败
       <el-button @click="load">重试</el-button>
     </div>
-    <div v-else-if="!data?.records.length" class="state">
-      <strong>暂无对比记录</strong>
-      <span class="hint">请检查筛选条件，或等待灰度项目的正式审查完成。</span>
-    </div>
-    <div v-else class="rows">
-      <div class="row head" aria-hidden="true">
-        <span>提交与项目</span><span>影子状态</span><span>正式 V1</span><span>影子 V2</span><span>问题分布</span>
-      </div>
-      <article v-for="row in data.records" :key="row.id" class="row comparison">
-        <div class="target">
-          <button type="button" class="shadow-action" @click="selected = row.id">
-            {{ row.targetTitle || row.headSha || row.targetId || '任务 #' + row.originalTaskId }}
-          </button>
-          <p class="hint">{{ row.projectName }} · 第 {{ row.roundNo }} 轮</p>
-          <p class="hint">{{ [row.operatorName, row.createdAt].filter(Boolean).join(' · ') }}</p>
-        </div>
-        <div class="result"><span :class="['badge', row.status]">{{ statusText[row.status] }}</span></div>
-        <div>
-          <span class="mobile-label">正式 V1</span>
-          <b class="formal">{{ number(row.originalIssueCount) }} 项</b>
-          <p class="hint">{{ number(row.originalScore) }} 分</p>
-        </div>
-        <div>
-          <span class="mobile-label">影子 V2</span>
-          <b class="experimental">{{ row.shadowIssueCount == null ? '—' : number(row.shadowIssueCount) + ' 项' }}</b>
-          <p v-if="row.shadowScore != null" class="hint">{{ number(row.shadowScore) }} 分</p>
-        </div>
-        <div class="distribution">
-          <template v-if="row.status === 'SUCCESS' && !row.errorMessage">
-            共同 {{ number(row.commonCount) }}
-            <p class="hint">仅 V1 {{ number(row.originalOnlyCount) }} · 仅 V2 {{ number(row.shadowOnlyCount) }}</p>
-            <p v-if="row.pendingCount" class="hint">待确认 {{ row.pendingCount }}</p>
+    <template v-else>
+      <el-table v-loading="loading" :data="data?.records ?? []" stripe row-key="id" element-loading-text="正在加载审查对比">
+        <el-table-column v-if="!compact" label="项目" min-width="82">
+          <template #default="{ row }">
+            <span class="project-name">{{ row.projectName }}</span>
+            <span class="hint">第 {{ row.roundNo }} 轮</span>
           </template>
-          <span v-else class="hint">{{ row.errorMessage || '暂无对比' }}</span>
-        </div>
-        <button type="button" class="shadow-action open" :aria-label="'查看对比 ' + row.id" @click="selected = row.id">
-          查看对比
-        </button>
-      </article>
-    </div>
-    <el-pagination v-if="data && data.total > pageSize" v-model:current-page="pageNo" class="pagination"
-                   layout="prev, pager, next" :pager-count="5" :total="data.total" :page-size="pageSize" size="small" />
+        </el-table-column>
+        <el-table-column :label="compact ? '提交与审查结果' : '提交信息'" min-width="135">
+          <template #default="{ row }">
+            <div v-if="compact" class="between">
+              <span class="hint">{{ row.projectName }} · 第 {{ row.roundNo }} 轮</span>
+              <span :class="['badge', row.status]">{{ statusText[row.status as ShadowStatus] }}</span>
+            </div>
+            <button type="button" class="target" :title="row.targetTitle || row.headSha || row.targetId" @click="selected = row.id">
+              {{ row.targetTitle || row.headSha || row.targetId || '任务 #' + row.originalTaskId }}
+            </button>
+            <span class="hint">{{ [row.operatorName, row.createdAt].filter(Boolean).join(' · ') }}</span>
+            <template v-if="compact">
+              <p class="mobile-results">
+                <span class="formal">V1 {{ result(row.originalIssueCount, row.originalScore) }}</span>
+                <span class="experimental">V2 {{ result(row.shadowIssueCount, row.shadowScore) }}</span>
+              </p>
+              <span class="hint">{{ distribution(row) }}</span>
+              <el-button link class="table-action" :aria-label="'查看对比 ' + row.id" @click="selected = row.id">查看对比</el-button>
+            </template>
+          </template>
+        </el-table-column>
+        <template v-if="!compact">
+          <el-table-column label="影子状态" width="84">
+            <template #default="{ row }">
+              <span :class="['badge', row.status]">{{ statusText[row.status as ShadowStatus] }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="正式 V1" min-width="66">
+            <template #default="{ row }">
+              <span class="formal">{{ result(row.originalIssueCount, row.originalScore) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="影子 V2" min-width="66">
+            <template #default="{ row }">
+              <span class="experimental">{{ result(row.shadowIssueCount, row.shadowScore) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="问题分布" min-width="114">
+            <template #default="{ row }">{{ distribution(row) }}</template>
+          </el-table-column>
+          <el-table-column label="操作" width="92" fixed="right">
+            <template #default="{ row }">
+              <el-button link class="table-action" :aria-label="'查看对比 ' + row.id" @click="selected = row.id">查看对比</el-button>
+            </template>
+          </el-table-column>
+        </template>
+        <template #empty>
+          <div v-if="!loading" class="state">
+            暂无对比记录
+            <span class="hint">请检查筛选条件。灰度项目完成正式审查后，V2 会按比例抽样审查。</span>
+          </div>
+        </template>
+      </el-table>
+      <ShadowPagination v-if="data" v-model:page="pageNo" v-model:size="pageSize" :total="data.total" />
+    </template>
     <ShadowDetail v-if="selected != null" :id="selected" @close="selected = undefined" />
   </section>
 </template>
@@ -58,31 +73,45 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import { fetchComparisons, type DateFilter, type ShadowStatus } from "../../api/shadow";
-import { number, statusText } from "./display";
+import { useCompactActions } from "../useCompactActions";
+import { result, distribution, statusText } from "./display";
 import { useShadowResource } from "./useShadowResource";
 import ShadowDetail from "./ShadowDetail.vue";
+import ShadowPagination from "./ShadowPagination.vue";
 
 const props = defineProps<{ filters: DateFilter & { status?: ShadowStatus; keyword?: string } }>();
 const selected = ref<number>();
+const compact = useCompactActions();
 const pageNo = ref(1);
-const pageSize = 10;
+const pageSize = ref(10);
 const { data, failed, loading, load } = useShadowResource(signal =>
-  fetchComparisons({ ...props.filters, pageNo: pageNo.value, pageSize }, signal));
+  fetchComparisons({ ...props.filters, pageNo: pageNo.value, pageSize: pageSize.value }, signal));
 
 watch(() => props.filters, () => { pageNo.value = 1; });
-watch([() => props.filters, pageNo], load, { immediate: true });
+watch([() => props.filters, pageNo, pageSize], load, { immediate: true });
 </script>
 
 <style scoped>
-.row { grid-template-columns: minmax(0, 1fr) 64px 76px 76px 140px 62px; }
-.target button { max-width: 100%; overflow-wrap: anywhere; }
-.target .hint { font-size: 12px; }
-.distribution { font-size: 13px; }
-@media (max-width: 840px), (min-width: 1081px) and (max-width: 1160px) {
-  .row { grid-template-columns: 1fr 1fr minmax(108px, 1.2fr); }
-  .target { grid-column: 1 / -1; }
-  .result { grid-column: 1; grid-row: 3; }
-  .open { grid-column: 2 / -1; justify-self: end; }
-  .distribution .hint { font-size: 12px; }
+.project-name { overflow-wrap: anywhere; }
+.formal, .experimental { display: inline-block; text-wrap: balance; word-break: normal; }
+.target {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.target:hover, .target:focus-visible { color: var(--cr-primary-deep); text-decoration: underline; }
+@media (max-width: 720px) {
+  .target { white-space: normal; overflow-wrap: anywhere; margin: 6px 0 2px; font-weight: 600; }
+  .mobile-results { display: flex; gap: 4px 14px; flex-wrap: wrap; margin-top: 6px; font-size: 13px; }
+  .table-action { margin-top: 8px; }
+  .between .hint { overflow-wrap: anywhere; word-break: break-all; }
 }
 </style>

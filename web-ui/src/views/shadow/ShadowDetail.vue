@@ -1,12 +1,12 @@
 <template>
-  <el-drawer v-model="open" title="审查对比详情" size="min(960px, 100vw)" @closed="emit('close')">
+  <el-drawer v-model="open" class="shadow-drawer" title="审查对比详情" size="min(960px, 100vw)" @closed="emit('close')">
     <div v-if="loading" class="state" role="status">正在加载详情…</div>
     <div v-else-if="failed" class="state" role="alert">
       详情加载失败
       <el-button @click="load">重试</el-button>
     </div>
     <div v-else-if="data" class="detail">
-      <div>
+      <div class="overview">
         <div class="between">
           <h2>{{ data.targetTitle || data.targetId || data.headSha }}</h2>
           <span :class="['badge', data.status]">{{ statusText[data.status] }}</span>
@@ -45,11 +45,11 @@
       <section v-if="data.status === 'SUCCESS' && !data.errorMessage">
         <h2>问题对照</h2>
         <p class="hint">文件、行号、类别和问题描述一致时归为共同问题。仅一侧报告的问题需人工核对。</p>
-        <div class="groups">
-          <button v-for="group in groups" :key="group.key" type="button"
+        <div class="groups" role="group" aria-label="问题分组">
+          <el-button v-for="group in groups" :key="group.key" :type="selected === group.key ? 'warning' : 'default'" plain
                   :aria-pressed="selected === group.key" @click="selected = group.key">
             {{ group.label }} {{ group.rows.length }}
-          </button>
+          </el-button>
         </div>
         <div v-if="!visibleRows.length" class="state">此分组暂无问题</div>
         <article v-for="(row, index) in visibleRows" :key="selected + index" class="pair issue">
@@ -104,19 +104,27 @@ watch(data, () => { selected.value = groups.value.find(group => group.rows.lengt
 void load();
 </script>
 
+<style>
+.shadow-page .shadow-drawer .el-drawer__header {
+  margin-bottom: 0;
+  padding: 14px 20px 12px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.shadow-page .shadow-drawer .el-drawer__body { background: var(--cr-surface-low); }
+</style>
+
 <style scoped>
-.detail { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.detail { display: grid; gap: 14px; color: var(--cr-text-soft); grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
 .detail p { margin-top: 6px; white-space: pre-wrap; line-height: 1.65; }
 .detail h2 { color: var(--cr-text); }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.summary { background: var(--cr-surface-low); border-radius: 8px; padding: 16px; }
+.overview, .summary, .detail > section { background: var(--cr-surface-paper); border-radius: 10px; padding: 16px; }
 .metrics { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
 .metrics b { color: var(--cr-text); }
 summary { margin-top: 8px; cursor: pointer; color: var(--shadow); }
 .groups { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.groups button { padding: 7px 10px; background: var(--cr-surface-low); border-radius: 6px; border: 0; cursor: pointer; color: inherit; }
-.groups button[aria-pressed=true] { color: var(--shadow); background: var(--cr-primary-soft); font-weight: 700; }
-.issue { padding: 18px 0; border-bottom: 1px solid var(--line); }
+.groups .el-button { margin: 0; }
+.issue { padding: 18px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
 .note { padding: 12px; background: #fff6e9; border-radius: 6px; }
 @media (max-width: 680px) {
   .pair { grid-template-columns: minmax(0, 1fr); }

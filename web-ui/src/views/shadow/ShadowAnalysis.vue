@@ -1,12 +1,15 @@
 <template>
-  <div v-if="loading" class="paper state" role="status">正在加载效果分析…</div>
-  <div v-else-if="failed" class="paper state" role="alert">
+  <div v-if="loading" class="table-panel state" role="status">正在加载效果分析…</div>
+  <div v-else-if="failed" class="table-panel state" role="alert">
     效果分析加载失败
     <el-button @click="load">重试</el-button>
   </div>
-  <div v-else-if="!data?.total" class="paper state">暂无影子审查数据</div>
+  <div v-else-if="!data?.total" class="table-panel state">
+    暂无影子审查数据
+    <span class="hint">项目有影子审查记录后，这里会显示执行情况、问题分布和模型消耗。</span>
+  </div>
   <template v-else>
-    <section class="paper">
+    <section class="table-panel">
       <h2>执行概况</h2>
       <div class="counts">
         <div v-for="(label, key) in labels" :key="key">
@@ -15,7 +18,7 @@
         </div>
       </div>
     </section>
-    <section v-if="data.success" class="paper">
+    <section v-if="data.success" class="table-panel">
       <h2>问题分布</h2>
       <div class="counts issues">
         <div v-for="(label, key) in groups" :key="key">
@@ -25,7 +28,7 @@
       </div>
       <p class="hint">同一组审查内，按文件、行号、类别和问题描述一一匹配。待确认项不参与匹配。</p>
     </section>
-    <section class="paper">
+    <section class="table-panel">
       <div class="between">
         <h2>成对样本对比</h2>
         <span class="hint">成功 {{ number(data.success) }} 组</span>
@@ -48,35 +51,45 @@
         </article>
       </div>
     </section>
-    <section v-if="data.projects.length" class="paper">
+    <section v-if="data.projects.length" class="table-panel">
       <div class="between">
         <h2>按项目对比</h2>
         <span class="hint"><b class="formal">正式 V1</b> / <b class="experimental">影子 V2</b></span>
       </div>
-      <div class="rows">
-        <div class="row head">
-          <span>项目</span><span>成功 / 总数</span>
-          <span v-for="metric in projectMetrics" :key="metric.key">{{ metric.label }}</span>
-        </div>
-        <div v-for="project in data.projects" :key="project.projectId" class="row">
-          <div>
-            <strong>{{ project.projectName }}</strong>
-            <p v-if="project.success" class="hint">
-              仅 V1 {{ number(project.originalOnlyCount) }} · 仅 V2 {{ number(project.shadowOnlyCount) }}
-            </p>
-          </div>
-          <span><span class="mobile-label">成功 / 总数</span>{{ project.success }} / {{ project.total }}</span>
-          <span v-for="metric in projectMetrics" :key="metric.key">
-            <span class="mobile-label">{{ metric.label }}</span>
-            <template v-if="project.success">
-              <span class="formal">{{ metric.format(project.original[metric.key]) }}</span>
-              /
-              <span class="experimental">{{ metric.format(project.shadow[metric.key]) }}</span>
+      <el-table :data="data.projects" row-key="projectId" stripe class="project-table">
+        <el-table-column label="项目名称" :min-width="compact ? 200 : 132">
+          <template #default="{ row }">
+            {{ row.projectName }}
+            <span v-if="row.success" class="hint">仅 V1 {{ number(row.originalOnlyCount) }} · 仅 V2 {{ number(row.shadowOnlyCount) }}</span>
+            <template v-if="compact">
+              <div class="between"><span>成功 / 总数</span>{{ row.success }} / {{ row.total }}</div>
+              <template v-if="row.success">
+                <div v-for="metric in projectMetrics" :key="metric.key" class="between">
+                  <span>{{ metric.label }}</span>
+                  <span>
+                    <span class="formal">{{ metric.format(row.original[metric.key]) }}</span> /
+                    <span class="experimental">{{ metric.format(row.shadow[metric.key]) }}</span>
+                  </span>
+                </div>
+              </template>
             </template>
-            <template v-else>—</template>
-          </span>
-        </div>
-      </div>
+          </template>
+        </el-table-column>
+        <template v-if="!compact">
+          <el-table-column label="成功 / 总数" width="106">
+            <template #default="{ row }">{{ row.success }} / {{ row.total }}</template>
+          </el-table-column>
+          <el-table-column v-for="metric in projectMetrics" :key="metric.key" :label="metric.label" min-width="100">
+            <template #default="{ row }">
+              <template v-if="row.success">
+                <span class="formal">{{ metric.format(row.original[metric.key]) }}</span> /
+                <span class="experimental">{{ metric.format(row.shadow[metric.key]) }}</span>
+              </template>
+              <template v-else>—</template>
+            </template>
+          </el-table-column>
+        </template>
+      </el-table>
     </section>
   </template>
 </template>
@@ -84,10 +97,12 @@
 <script setup lang="ts">
 import { watch } from "vue";
 import { fetchShadowStats, type DateFilter, type SideStat } from "../../api/shadow";
+import { useCompactActions } from "../useCompactActions";
 import { differenceLabel, duration, number } from "./display";
 import { useShadowResource } from "./useShadowResource";
 
 const props = defineProps<{ filters: DateFilter }>();
+const compact = useCompactActions();
 const labels = { total: "全部", success: "成功", pending: "待执行", running: "执行中", failed: "失败", skipped: "已跳过", canceled: "已取消" };
 const groups = { commonCount: "共同", originalOnlyCount: "仅 V1", shadowOnlyCount: "仅 V2", pendingCount: "V2 待确认" };
 const projectMetrics = [
@@ -114,26 +129,26 @@ watch(() => props.filters, load, { immediate: true });
 
 <style scoped>
 .issues + .hint, .between + .hint { margin-top: 8px; }
-.counts { margin-top: 16px; display: grid; grid-template-columns: repeat(7, 1fr); gap: 16px; }
+.counts { margin-top: 16px; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 16px; }
 .counts strong { display: block; font-size: 22px; margin-top: 3px; }
 .issues { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .counts div:nth-child(2) strong { color: var(--formal); }
 .issues div:nth-child(3) strong { color: var(--shadow); }
 .charts { display: grid; gap: 24px 40px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 22px; }
 .bar { display: grid; gap: 12px; grid-template-columns: auto 1fr minmax(95px, auto); align-items: center; font-size: 13px; margin-top: 9px; }
-.track, .track span { height: 8px; border-radius: 3px; display: block; }
+.track, .track span { height: 6px; border-radius: 999px; display: block; }
 .track { background: var(--cr-surface-low); }
 .track span { background: currentColor; }
-.experimental .track span { background: #f29829; }
+.experimental .track span { background: var(--cr-primary); }
 .bar strong { text-align: right; }
-.row { grid-template-columns: 1.4fr .8fr .85fr 1fr 1.5fr 1.4fr; font-size: 13px; }
+.project-table { margin-top: 16px; }
 @media (max-width: 840px), (min-width: 1081px) and (max-width: 1160px) {
-  .row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .charts { grid-template-columns: minmax(0, 1fr); }
   .counts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @media (max-width: 480px) {
-  .counts strong { font-size: 17px; }
+  .counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .counts strong { font-size: 20px; }
   .bar { gap: 6px; }
 }
 </style>
