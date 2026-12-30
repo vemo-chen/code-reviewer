@@ -7,6 +7,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.vemo.codereview.review.model.AggregatedReviewOutput;
 import com.vemo.codereview.review.model.ReviewCommentDraft;
 import com.vemo.codereview.review.model.ReviewSummary;
 import com.vemo.codereview.shadow.runner.ShadowOutcome;
@@ -32,6 +33,25 @@ class ShadowQueueTest {
     private ShadowScanner scanner;
     private ShadowQueue queue;
     private final ShadowReviewRunner runner = mock(ShadowReviewRunner.class);
+
+    @Test
+    void oversizedCodeEnrichmentKeepsTheOriginalReportAndAccountsForModelUsage() {
+        AggregatedReviewOutput output = new AggregatedReviewOutput();
+        ReviewCommentDraft issue = new ReviewCommentDraft();
+        issue.setMessage("original finding");
+        ReviewSummary summary = new ReviewSummary();
+        summary.setFinalScore(84);
+        summary.setComments(Arrays.asList(issue));
+        output.setSummary(summary);
+        ShadowSnapshot.withOptionalCode(new ObjectMapper(), output, () -> {
+            issue.setSuggestedCode(new String(new char[ShadowSnapshot.MAX_BYTES / 2]).replace('\0', '界'));
+            output.setOutputTokens(100);
+        });
+        assertThat(output.getSummary().getFinalScore()).isEqualTo(84);
+        assertThat(output.getSummary().getComments().get(0).getMessage()).isEqualTo("original finding");
+        assertThat(output.getSummary().getComments().get(0).getSuggestedCode()).isNull();
+        assertThat(output.getOutputTokens()).isEqualTo(100);
+    }
 
     @BeforeEach
     void setUp() {

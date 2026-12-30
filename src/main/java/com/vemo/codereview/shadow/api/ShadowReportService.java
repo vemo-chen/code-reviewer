@@ -99,11 +99,16 @@ class ShadowReportService {
         return new Page(total, pageNo, pageSize, records);
     }
 
-    public ShadowComparison detail(long id) {
+    public ShadowComparison detail(long id, String view) {
         Filter filter = scope(null, null, null);
+        if (view != null && !"reports".equals(view)) {
+            throw new IllegalArgumentException("无效的影子审查详情视图");
+        }
         List<ShadowComparison> matches = db.query(ROW + ",t.original_result_json,t.shadow_result_json"
                 + filter.sql + " AND t.id=:id",
-            filter.params.addValue("id", id), (rs, index) -> new ShadowComparison(rs, reader, true));
+            filter.params.addValue("id", id), (rs, index) -> view == null
+                ? new ShadowComparison(rs, reader, true)
+                : new ShadowComparison.Reports(rs, reader));
         if (matches.isEmpty()) {
             throw ShadowProjectService.forbidden();
         }

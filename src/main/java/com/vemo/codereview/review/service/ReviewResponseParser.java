@@ -68,7 +68,7 @@ public class ReviewResponseParser {
         }
     }
 
-    static boolean isLengthTruncated(ChatCompletionResponse response) {
+    public static boolean isLengthTruncated(ChatCompletionResponse response) {
         if (response == null || response.getChoices() == null || response.getChoices().isEmpty()) {
             return false;
         }

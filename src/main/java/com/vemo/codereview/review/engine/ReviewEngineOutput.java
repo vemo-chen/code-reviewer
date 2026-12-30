@@ -16,13 +16,18 @@ public final class ReviewEngineOutput {
     private final ReviewSummary summary;
     private final ChatCompletionResponse response;
     private final AggregatedReviewOutput aggregate;
+    private final int remainingExtraCalls;
 
     public static ReviewEngineOutput single(ReviewSummary summary, ChatCompletionResponse response) {
-        return new ReviewEngineOutput(summary, response, null);
+        return new ReviewEngineOutput(summary, response, null, 0);
     }
 
     public static ReviewEngineOutput batched(AggregatedReviewOutput aggregate) {
-        return new ReviewEngineOutput(aggregate.getSummary(), null, aggregate);
+        return batched(aggregate, 0);
+    }
+
+    public static ReviewEngineOutput batched(AggregatedReviewOutput aggregate, int remainingExtraCalls) {
+        return new ReviewEngineOutput(aggregate.getSummary(), null, aggregate, remainingExtraCalls);
     }
 
     public static ReviewEngineOutput empty(LlmRuntimeConfig runtimeConfig) {

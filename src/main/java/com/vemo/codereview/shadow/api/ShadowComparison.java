@@ -1,5 +1,7 @@
 package com.vemo.codereview.shadow.api;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.vemo.codereview.review.model.ReviewCommentDraft;
 import com.vemo.codereview.review.model.ReviewSummary;
@@ -61,7 +63,7 @@ public class ShadowComparison {
     private List<Pair> issues;
     private List<Issue> pendingIssues;
 
-    ShadowComparison(ResultSet rs, ObjectReader reader, boolean detail) throws SQLException {
+    private ShadowComparison(ResultSet rs) throws SQLException {
         id = rs.getLong("id");
         projectId = rs.getLong("project_id");
         projectName = rs.getString("project_name");
@@ -96,6 +98,10 @@ public class ShadowComparison {
         } else if ("SKIPPED".equals(status)) {
             errorMessage = "未满足影子审查条件，已跳过";
         }
+    }
+
+    ShadowComparison(ResultSet rs, ObjectReader reader, boolean detail) throws SQLException {
+        this(rs);
         boolean success = "SUCCESS".equals(status);
         if (!detail) {
             if (success) {
@@ -130,6 +136,35 @@ public class ShadowComparison {
             }
         } catch (IOException ex) {
             errorMessage = "审查快照不可用，无法对比";
+        }
+    }
+
+    @JsonIgnoreProperties({"issues", "pendingIssues", "commonCount", "pendingCount", "originalOnlyCount", "shadowOnlyCount"})
+    static final class Reports extends ShadowComparison {
+        Reports(ResultSet rs, ObjectReader reader) throws SQLException {
+            super(rs);
+            ObjectReader strict = reader.with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+            super.original = report(strict, rs.getString("original_result_json"), false);
+            boolean success = "SUCCESS".equals(getStatus());
+            if (success) {
+                super.shadow = report(strict, rs.getString("shadow_result_json"), true);
+            }
+            if (super.original == null || (success && super.shadow == null)) {
+                super.errorMessage = "审查快照不可用";
+            }
+        }
+
+        private static Report report(ObjectReader reader, String json, boolean shadow) {
+            try {
+                ReviewSummary result = read(reader, json);
+                // Both snapshot writers persist a list, even when empty. An oversized V1 snapshot is stored as {}.
+                if (result.getComments() == null || result.getComments().contains(null)) {
+                    return null;
+                }
+                return new Report(result, shadow);
+            } catch (IOException ex) {
+                return null;
+            }
         }
     }
 
@@ -223,11 +258,69 @@ public class ShadowComparison {
         private final String advice;
 
         Summary(ReviewSummary result) {
-            summary = result.getSummary();
-            briefSummary = result.getBriefSummary();
+            this(result, result.getSummary(), result.getBriefSummary());
+        }
+
+        Summary(ReviewSummary result, String summary, String briefSummary) {
+            this.summary = summary;
+            this.briefSummary = briefSummary;
             riskLevel = result.getRiskLevel();
             scoreReason = result.getScoreReason();
             advice = result.getAdvice();
+        }
+    }
+
+    @Getter
+    static final class Report extends Summary {
+        // Match only complete paragraphs emitted by ReviewBatchAggregator and ReviewVerifier.
+        private static final Pattern NOTICE = Pattern.compile(
+            "明确问题 \\d+ 项，待确认 \\d+ 项。待确认项不计入风险等级和硬性规则扣分。"
+                + "|独立复核后确认 \\d+ 项，待确认 \\d+ 项。");
+        private final String status = "SUCCESS";
+        private final Integer finalScore;
+        private final Integer suggestedScore;
+        private final Integer deductionScore;
+        private final List<ReportComment> comments = new ArrayList<>();
+
+        Report(ReviewSummary result, boolean shadow) {
+            super(result, shadow ? clean(result.getSummary()) : result.getSummary(),
+                shadow ? clean(result.getBriefSummary()) : result.getBriefSummary());
+            finalScore = result.getFinalScore();
+            suggestedScore = result.getSuggestedScore();
+            deductionScore = result.getDeductionScore();
+            for (ReviewCommentDraft item : result.getComments()) {
+                if (!shadow || !"NEEDS_CONFIRMATION".equalsIgnoreCase(item.getEvidenceType())) {
+                    comments.add(new ReportComment(item));
+                }
+            }
+        }
+
+        private static String clean(String value) {
+            if (value == null || !value.contains("待确认")) {
+                return value;
+            }
+            List<String> body = new ArrayList<>();
+            for (String paragraph : value.split("\n\n", -1)) {
+                if (!NOTICE.matcher(paragraph).matches()) {
+                    body.add(paragraph);
+                }
+            }
+            return body.isEmpty() ? null : String.join("\n\n", body);
+        }
+    }
+
+    @JsonIgnoreProperties({"line", "existingCode"})
+    static final class ReportComment extends Issue {
+        ReportComment(ReviewCommentDraft item) {
+            super(item);
+        }
+
+        public Integer getLineNo() {
+            return getLine();
+        }
+
+        public String getCurrentCode() {
+            return getExistingCode();
         }
     }
 

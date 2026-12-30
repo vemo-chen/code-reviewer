@@ -102,6 +102,11 @@ class ShadowControllerTest {
         read(owner, "comparisons").andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(1));
         read(owner, "stats").andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(1));
         read(owner, "comparisons/10").andExpect(status().isOk());
+        read(owner, "comparisons/10?view=reports").andExpect(status().isOk());
+        read(owner, "comparisons/11?view=reports").andExpect(status().isForbidden());
+        read(owner, "comparisons/888?view=reports").andExpect(status().isForbidden());
+        read(member, "comparisons/10?view=reports").andExpect(status().isForbidden());
+        read(owner, "comparisons/10?view=unknown").andExpect(status().isBadRequest());
         read(admin, "comparisons").andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(2));
         for (String path : Arrays.asList("stats?projectId=4", "comparisons?projectId=4", "comparisons/11", "comparisons/888")) {
             read(owner, path).andExpect(status().isForbidden());
@@ -295,6 +300,137 @@ class ShadowControllerTest {
             .andExpect(jsonPath("$.data.issues[4].kind").value("ORIGINAL_ONLY"))
             .andExpect(jsonPath("$.data.pendingIssues.length()").value(1))
             .andExpect(jsonPath("$.data.pendingIssues[0].evidenceType").value("NEEDS_CONFIRMATION"));
+    }
+
+    @Test
+    void reportsPreserveSnapshotOrderAndReturnOnlyVerifiedCodeWithoutMatching() throws Exception {
+        configure(admin, 2, true, 100).andExpect(status().isOk());
+        task(52, 2, "SUCCESS");
+        String issue = "{\"filePath\":\"Test.java\",\"line\":9,\"category\":\"logic\",\"severity\":\"HIGH\","
+            + "\"message\":\"shared\",\"suggestion\":\"guard\",\"evidenceType\":\"DIFF_ONLY\",\"confidence\":\"HIGH\","
+            + "\"existingCode\":\"private-test-marker\",\"verifiedCurrentCode\":\"verified\","
+            + "\"suggestedCode\":\"fix\",\"codeStartLine\":8,\"codeEndLine\":10}";
+        String originalOnly = "{\"message\":\"V1 first\",\"evidenceType\":\"NEEDS_CONFIRMATION\"}";
+        String shadowOnly = "{\"message\":\"V2 last\",\"existingCode\":\"private-test-marker\","
+            + "\"codeStartLine\":1,\"codeEndLine\":2}";
+        String pending = "{\"message\":\"private-test-marker\",\"evidenceType\":\"needs_confirmation\"}";
+        String original = "{\"summary\":\"V1\",\"briefSummary\":\"待确认订单\",\"riskLevel\":\"HIGH\","
+            + "\"finalScore\":70,\"suggestedScore\":80,\"deductionScore\":10,\"scoreReason\":\"reason1\","
+            + "\"advice\":\"advice1\",\"rawResponse\":\"private-test-marker\",\"comments\":[" + originalOnly + "," + issue + "]}";
+        String brief = "明确问题 3 项，待确认 1 项。待确认项不计入风险等级和硬性规则扣分。";
+        String shadow = "{\"summary\":\"" + brief + "\\n\\n待确认订单不能提交。\",\"briefSummary\":\"" + brief + "\","
+            + "\"riskLevel\":\"MEDIUM\",\"finalScore\":85,\"suggestedScore\":89,\"deductionScore\":4,"
+            + "\"scoreReason\":\"reason2\",\"advice\":\"advice2\",\"comments\":["
+            + String.join(",", issue, pending, issue, shadowOnly) + "]}";
+        db.update("UPDATE review_shadow_task SET original_result_json=?,shadow_result_json=?,common_count=1,pending_count=1,"
+            + "execution_token='private-test-marker',error_message='private-test-marker' WHERE id=52", original, shadow);
+        read(owner, "comparisons/52?view=reports").andExpect(status().isOk())
+            .andExpect(header().string("Cache-Control", "no-store"))
+            .andExpect(content().string(not(containsString("private-test-marker"))))
+            .andExpect(jsonPath("$.data.issues").doesNotHaveJsonPath())
+            .andExpect(jsonPath("$.data.pendingIssues").doesNotHaveJsonPath())
+            .andExpect(jsonPath("$.data.commonCount").doesNotHaveJsonPath())
+            .andExpect(jsonPath("$.data.pendingCount").doesNotHaveJsonPath())
+            .andExpect(jsonPath("$.data.errorMessage").isEmpty())
+            .andExpect(jsonPath("$.data.original.status").value("SUCCESS"))
+            .andExpect(jsonPath("$.data.original.summary").value("V1"))
+            .andExpect(jsonPath("$.data.original.briefSummary").value("待确认订单"))
+            .andExpect(jsonPath("$.data.original.riskLevel").value("HIGH"))
+            .andExpect(jsonPath("$.data.original.finalScore").value(70))
+            .andExpect(jsonPath("$.data.original.suggestedScore").value(80))
+            .andExpect(jsonPath("$.data.original.deductionScore").value(10))
+            .andExpect(jsonPath("$.data.original.scoreReason").value("reason1"))
+            .andExpect(jsonPath("$.data.original.advice").value("advice1"))
+            .andExpect(jsonPath("$.data.original.comments.length()").value(2))
+            .andExpect(jsonPath("$.data.original.comments[0].message").value("V1 first"))
+            .andExpect(jsonPath("$.data.original.comments[0].evidenceType").value("NEEDS_CONFIRMATION"))
+            .andExpect(jsonPath("$.data.original.comments[1].lineNo").value(9))
+            .andExpect(jsonPath("$.data.original.comments[1].currentCode").value("verified"))
+            .andExpect(jsonPath("$.data.shadow.status").value("SUCCESS"))
+            .andExpect(jsonPath("$.data.shadow.summary").value("待确认订单不能提交。"))
+            .andExpect(jsonPath("$.data.shadow.briefSummary").isEmpty())
+            .andExpect(jsonPath("$.data.shadow.riskLevel").value("MEDIUM"))
+            .andExpect(jsonPath("$.data.shadow.finalScore").value(85))
+            .andExpect(jsonPath("$.data.shadow.suggestedScore").value(89))
+            .andExpect(jsonPath("$.data.shadow.deductionScore").value(4))
+            .andExpect(jsonPath("$.data.shadow.scoreReason").value("reason2"))
+            .andExpect(jsonPath("$.data.shadow.advice").value("advice2"))
+            .andExpect(jsonPath("$.data.shadow.comments.length()").value(3))
+            .andExpect(jsonPath("$.data.shadow.comments[0].message").value("shared"))
+            .andExpect(jsonPath("$.data.shadow.comments[0].severity").value("HIGH"))
+            .andExpect(jsonPath("$.data.shadow.comments[0].category").value("logic"))
+            .andExpect(jsonPath("$.data.shadow.comments[0].suggestion").value("guard"))
+            .andExpect(jsonPath("$.data.shadow.comments[0].filePath").value("Test.java"))
+            .andExpect(jsonPath("$.data.shadow.comments[0].lineNo").value(9))
+            .andExpect(jsonPath("$.data.shadow.comments[0].line").doesNotHaveJsonPath())
+            .andExpect(jsonPath("$.data.shadow.comments[0].currentCode").value("verified"))
+            .andExpect(jsonPath("$.data.shadow.comments[0].existingCode").doesNotHaveJsonPath())
+            .andExpect(jsonPath("$.data.shadow.comments[0].suggestedCode").value("fix"))
+            .andExpect(jsonPath("$.data.shadow.comments[0].codeStartLine").value(8))
+            .andExpect(jsonPath("$.data.shadow.comments[0].codeEndLine").value(10))
+            .andExpect(jsonPath("$.data.shadow.comments[0].evidenceType").value("DIFF_ONLY"))
+            .andExpect(jsonPath("$.data.shadow.comments[0].confidence").value("HIGH"))
+            .andExpect(jsonPath("$.data.shadow.comments[1].message").value("shared"))
+            .andExpect(jsonPath("$.data.shadow.comments[2].message").value("V2 last"))
+            .andExpect(jsonPath("$.data.shadow.comments[2].currentCode").isEmpty())
+            .andExpect(jsonPath("$.data.shadow.comments[2].codeStartLine").isEmpty())
+            .andExpect(jsonPath("$.data.shadow.comments[2].codeEndLine").isEmpty());
+    }
+
+    @Test
+    void reportsHideOnlyGeneratedV2NoticesIncludingZeroPendingAndKeepBusinessText() throws Exception {
+        configure(admin, 2, true, 100).andExpect(status().isOk());
+        task(53, 2, "SUCCESS");
+        String notice = "独立复核后确认 0 项，待确认 0 项。";
+        String original = "{\"summary\":\"" + notice + "\",\"comments\":[]}";
+        String shadow = "{\"summary\":\"" + notice + "\",\"briefSummary\":\"" + notice + "\",\"comments\":[]}";
+        db.update("UPDATE review_shadow_task SET original_result_json=?,shadow_result_json=? WHERE id=53", original, shadow);
+        read(owner, "comparisons/53?view=reports").andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.original.summary").value(notice))
+            .andExpect(jsonPath("$.data.shadow.summary").isEmpty())
+            .andExpect(jsonPath("$.data.shadow.briefSummary").isEmpty())
+            .andExpect(jsonPath("$.data.shadow.comments").isArray())
+            .andExpect(jsonPath("$.data.shadow.comments").isEmpty());
+        String body = notice + "属于测试文案，待确认状态未校验。";
+        db.update("UPDATE review_shadow_task SET shadow_result_json=? WHERE id=53", shadow.replace(notice, body));
+        read(owner, "comparisons/53?view=reports").andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.shadow.summary").value(body))
+            .andExpect(jsonPath("$.data.shadow.briefSummary").value(body));
+        db.update("UPDATE review_shadow_task SET shadow_result_json=? WHERE id=53",
+            shadow.replace(notice, body + "\\n\\n" + notice));
+        read(owner, "comparisons/53?view=reports").andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.shadow.summary").value(body));
+    }
+
+    @Test
+    void reportsNeverShowAnUnfinishedShadowAndKeepTheOtherReportWhenASnapshotIsUnavailable() throws Exception {
+        configure(admin, 2, true, 100).andExpect(status().isOk());
+        task(54, 2, "PENDING");
+        String good = "{\"summary\":\"available\",\"comments\":[]}";
+        String stale = "{\"summary\":\"private-test-marker\",\"comments\":[]}";
+        for (String state : Arrays.asList("PENDING", "RUNNING", "FAILED", "SKIPPED", "CANCELED")) {
+            db.update("UPDATE review_shadow_task SET status=?,original_result_json=?,shadow_result_json=?,"
+                + "error_message='private-test-marker' WHERE id=54", state, good, stale);
+            read(admin, "comparisons/54?view=reports").andExpect(status().isOk())
+                .andExpect(content().string(not(containsString("private-test-marker"))))
+                .andExpect(jsonPath("$.data.status").value(state))
+                .andExpect(jsonPath("$.data.original.summary").value("available"))
+                .andExpect(jsonPath("$.data.shadow").isEmpty());
+        }
+        for (String bad : Arrays.asList("{private-test-marker", "null", "{}", "{\"comments\":[null]}", stale + "{}")) {
+            db.update("UPDATE review_shadow_task SET status='SUCCESS',original_result_json=?,shadow_result_json=?"
+                + " WHERE id=54", good, bad);
+            read(admin, "comparisons/54?view=reports").andExpect(status().isOk())
+                .andExpect(content().string(not(containsString("private-test-marker"))))
+                .andExpect(jsonPath("$.data.original.summary").value("available"))
+                .andExpect(jsonPath("$.data.shadow").isEmpty())
+                .andExpect(jsonPath("$.data.errorMessage").isNotEmpty());
+        }
+        db.update("UPDATE review_shadow_task SET original_result_json='{}',shadow_result_json=? WHERE id=54", good);
+        read(admin, "comparisons/54?view=reports").andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.original").isEmpty())
+            .andExpect(jsonPath("$.data.shadow.summary").value("available"))
+            .andExpect(jsonPath("$.data.errorMessage").isNotEmpty());
     }
 
     @Test

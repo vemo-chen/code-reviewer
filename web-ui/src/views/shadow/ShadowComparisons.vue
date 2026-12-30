@@ -22,12 +22,12 @@
               {{ row.targetTitle || row.headSha || row.targetId || '任务 #' + row.originalTaskId }}
             </button>
             <span class="hint">{{ [row.operatorName, row.createdAt].filter(Boolean).join(' · ') }}</span>
+            <span v-if="row.errorMessage" class="hint">{{ row.errorMessage }}</span>
             <template v-if="compact">
               <p class="mobile-results">
                 <span class="formal">V1 {{ result(row.originalIssueCount, row.originalScore) }}</span>
                 <span class="experimental">V2 {{ result(row.shadowIssueCount, row.shadowScore) }}</span>
               </p>
-              <span class="hint">{{ distribution(row) }}</span>
               <el-button link class="table-action" :aria-label="'查看对比 ' + row.id" @click="selected = row.id">查看对比</el-button>
             </template>
           </template>
@@ -47,9 +47,6 @@
             <template #default="{ row }">
               <span class="experimental">{{ result(row.shadowIssueCount, row.shadowScore) }}</span>
             </template>
-          </el-table-column>
-          <el-table-column label="问题分布" min-width="114">
-            <template #default="{ row }">{{ distribution(row) }}</template>
           </el-table-column>
           <el-table-column label="操作" width="92" fixed="right">
             <template #default="{ row }">
@@ -74,7 +71,7 @@
 import { ref, watch } from "vue";
 import { fetchComparisons, type DateFilter, type ShadowStatus } from "../../api/shadow";
 import { useCompactActions } from "../useCompactActions";
-import { result, distribution, statusText } from "./display";
+import { result, statusText } from "./display";
 import { useShadowResource } from "./useShadowResource";
 import ShadowDetail from "./ShadowDetail.vue";
 import ShadowPagination from "./ShadowPagination.vue";

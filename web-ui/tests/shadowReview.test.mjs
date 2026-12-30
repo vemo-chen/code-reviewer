@@ -12,7 +12,7 @@ const vite = await createServer({
 });
 const [
   { useAuthStore }, { useShadowAccess }, { useShadowResource },
-  { differenceLabel, duration, number, validRate, result, distribution }, shadowApi, { default: http }
+  { differenceLabel, duration, number, validRate, result }, shadowApi, { default: http }
 ] = await Promise.all([
   "/src/stores/auth.ts", "/src/stores/shadowAccess.ts", "/src/views/shadow/useShadowResource.ts",
   "/src/views/shadow/display.ts", "/src/api/shadow.ts", "/src/api/http.ts"
@@ -144,6 +144,7 @@ test("shadow requests use separate endpoints and omit formal project writes", as
   assert.deepEqual(get.mock.calls.map(c => c.arguments[0]), [
     "/shadow/projects", "/shadow/comparisons", "/shadow/comparisons/8", "/shadow/stats"
   ]);
+  assert.deepEqual(get.mock.calls[2].arguments[1], { params: { view: "reports" }, signal });
   assert.deepEqual(get.mock.calls.at(-1).arguments[1].params, params);
   assert.deepEqual(put.mock.calls[0].arguments, ["/shadow/projects/7", { enabled: true, sampleRate: 30 }]);
 });
@@ -161,13 +162,8 @@ test("percentages require a nonzero baseline, missing observations are not count
   assert.deepEqual([0, 1, 20, 20.5, 100, 101, null, undefined].filter(validRate), [1, 20, 100]);
 });
 
-test("comparison cells distinguish zero values from missing reviews and pending issues", () => {
+test("comparison cells distinguish zero values from missing reviews", () => {
   assert.equal(result(null, null), "—");
   assert.equal(result(0, null), "0 项");
   assert.equal(result(1, 0), "1 项 / 0 分");
-  const row = { status: "SUCCESS", commonCount: 0, originalOnlyCount: 1, shadowOnlyCount: 3 };
-  assert.equal(distribution(row), "共同 0 · 仅 V1 1 · 仅 V2 3");
-  assert.equal(distribution({ ...row, pendingCount: 2 }), "共同 0 · 仅 V1 1 · 仅 V2 3 · 待确认 2");
-  assert.equal(distribution({ ...row, status: "RUNNING" }), "暂无对比");
-  assert.equal(distribution({ ...row, errorMessage: "解析失败" }), "解析失败");
 });

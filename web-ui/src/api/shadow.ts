@@ -1,5 +1,6 @@
 import axios from "axios";
 import http from "./http";
+import type { ReviewReportData } from "./reviewReport";
 
 export interface ProjectRef {
   projectId: number;
@@ -48,47 +49,14 @@ export interface Comparison extends ProjectRef {
   shadowTokens: number | null;
   originalLatencyMs: number | null;
   shadowLatencyMs: number | null;
-  commonCount: number | null;
-  shadowOnlyCount: number | null;
-  originalOnlyCount: number | null;
-  pendingCount: number | null;
   retryCount: number;
   nextRetryAt: string | null;
   errorMessage: string | null;
 }
 
-interface Summary {
-  summary: string | null;
-  briefSummary: string | null;
-  riskLevel: string | null;
-  scoreReason: string | null;
-  advice: string | null;
-}
-
-export interface Issue {
-  filePath: string | null;
-  line: number | null;
-  severity: string | null;
-  category: string | null;
-  message: string | null;
-  suggestion: string | null;
-  existingCode: string | null;
-  suggestedCode: string | null;
-  evidenceType: string | null;
-  confidence: string | null;
-  codeStartLine: number | null;
-  codeEndLine: number | null;
-}
-
 export interface ComparisonDetail extends Comparison {
-  original: Summary | null;
-  shadow: Summary | null;
-  issues: {
-    kind: "COMMON" | "SHADOW_ONLY" | "ORIGINAL_ONLY";
-    original: Issue | null;
-    shadow: Issue | null;
-  }[];
-  pendingIssues: Issue[];
+  original: ReviewReportData | null;
+  shadow: ReviewReportData | null;
 }
 
 export interface SideStat {
@@ -102,10 +70,6 @@ export interface SideStat {
 interface PairedStats {
   total: number;
   success: number;
-  commonCount: number;
-  originalOnlyCount: number;
-  shadowOnlyCount: number;
-  pendingCount: number;
   original: SideStat;
   shadow: SideStat;
 }
@@ -148,7 +112,7 @@ export const fetchComparisons = (params: ComparisonFilter, signal: AbortSignal) 
   http.get<{ data: Page }>("/shadow/comparisons", { params, signal });
 
 export const fetchComparison = (id: number, signal: AbortSignal) =>
-  http.get<{ data: ComparisonDetail }>(`/shadow/comparisons/${id}`, { signal });
+  http.get<{ data: ComparisonDetail }>(`/shadow/comparisons/${id}`, { params: { view: "reports" }, signal });
 
 export const fetchShadowStats = (params: DateFilter, signal: AbortSignal) =>
   http.get<{ data: ShadowStats }>("/shadow/stats", { params, signal });

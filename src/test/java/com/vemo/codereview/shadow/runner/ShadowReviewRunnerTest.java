@@ -8,6 +8,7 @@ import static org.mockito.Mockito.doAnswer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.vemo.codereview.CodeReviewerApplication;
 import com.vemo.codereview.review.engine.v2.V2ReviewEngine;
+import com.vemo.codereview.review.model.ReviewCommentDraft;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -97,6 +98,33 @@ class ShadowReviewRunnerTest {
         } else {
             assertThat(fixture.paths).contains("/api/v4/projects/123/repository/commits/" + HEAD + "/diff?per_page=100&page=1");
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void completesConfirmedLineOnlyFindingAfterVerificationAndAccountsForEveryCall(boolean contextEnabled) {
+        seed("commit");
+        db.update("UPDATE project_profile SET review_context_enabled=? WHERE id=1", contextEnabled);
+        fixture.reportFinding = true;
+
+        ShadowOutcome outcome = runner.run(5, token);
+
+        assertThat(fixture.findingSteps).containsExactly("review", "verify", "fix");
+        assertThat(fixture.fixRequest).contains("Demo.java", "int value() { return 2; }").doesNotContain("return 1;");
+        assertThat(outcome.getSummary().getComments()).hasSize(1);
+        ReviewCommentDraft comment = outcome.getSummary().getComments().get(0);
+        assertThat(comment.getFilePath()).isEqualTo("Demo.java");
+        assertThat(comment.getLine()).isEqualTo(2);
+        assertThat(comment.getEvidenceType()).isEqualTo("DIFF_ONLY");
+        assertThat(comment.getVerifiedCurrentCode()).isEqualTo("class Demo {\n    int value() { return 2; }\n}");
+        assertThat(comment.getCodeStartLine()).isEqualTo(1);
+        assertThat(comment.getCodeEndLine()).isEqualTo(3);
+        assertThat(comment.getSuggestion()).isEqualTo("恢复原有返回值");
+        assertThat(comment.getSuggestedCode()).isEqualTo("    int value() { return 1; }");
+        assertThat(outcome.getSummary().getFinalScore()).isEqualTo(86);
+        assertThat(outcome.getInputTokens()).isEqualTo(44 * fixture.calls.get());
+        assertThat(outcome.getOutputTokens()).isEqualTo(10 * fixture.calls.get());
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM code_review_comment", Integer.class)).isZero();
     }
 
     @ParameterizedTest
@@ -238,6 +266,9 @@ class ShadowReviewRunnerTest {
         volatile String history = "[" + VERSION + "]";
         volatile boolean paginated;
         volatile String replyModel = "fixture";
+        volatile boolean reportFinding;
+        volatile String fixRequest;
+        final List<String> findingSteps = new CopyOnWriteArrayList<>();
 
         @Override
         public MockResponse dispatch(RecordedRequest request) {
@@ -245,10 +276,27 @@ class ShadowReviewRunnerTest {
             String path = request.getRequestUrl().encodedPath();
             if (path.equals("/v1/chat/completions")) {
                 calls.incrementAndGet();
-                boolean plan = request.getBody().readUtf8().contains("evidence planner");
+                String body = request.getBody().readUtf8();
+                boolean plan = body.contains("evidence planner");
                 if (plan) plans.incrementAndGet();
                 String content = plan ? "{\"queries\":[]}" : "{\"summary\":\"ok\",\"suggestedScore\":100,"
                     + "\"riskLevel\":\"LOW\",\"comments\":[]}";
+                if (reportFinding && body.contains("senior code reviewer")) {
+                    findingSteps.add("review");
+                    content = "{\"comments\":[{\"filePath\":\"Demo.java\",\"line\":2,\"severity\":\"HIGH\","
+                        + "\"message\":\"value() 不再返回约定的 1\",\"evidenceType\":\"DIFF_ONLY\"}]}";
+                } else if (reportFinding && body.contains("independent verifier")) {
+                    findingSteps.add("verify");
+                    content = "{\"suggestedScore\":86,\"verdicts\":[{\"id\":1,\"decision\":\"CONFIRM\","
+                        + "\"counterCode\":\"NEW\",\"reason\":\"value() 的返回值从 1 改为 2\","
+                        + "\"delta\":{\"kind\":\"REGRESSION\",\"baseLine\":2,\"input\":\"value()\","
+                        + "\"before\":\"返回 1\",\"after\":\"返回 2\"}}]}";
+                } else if (reportFinding && body.contains("Complete only missing fixes")) {
+                    findingSteps.add("fix");
+                    fixRequest = body;
+                    content = "{\"fixes\":[{\"id\":1,\"line\":2,\"suggestion\":\"恢复原有返回值\","
+                        + "\"suggestedCode\":\"    int value() { return 1; }\"}]}";
+                }
                 return new MockResponse().setBody("{\"model\":\"" + replyModel + "\",\"choices\":[{\"finish_reason\":\"stop\","
                     + "\"message\":{\"role\":\"assistant\",\"content\":" + json.valueToTree(content) + "}}],"
                     + "\"usage\":{\"prompt_tokens\":44,\"completion_tokens\":10}}");

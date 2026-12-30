@@ -23,7 +23,7 @@ public class ReviewCommentDraft {
     private String message;
     private String suggestion;
     private String existingCode;
-    // Only the locator can populate this from a verified quote or a visible new-side snippet.
+    // Only verified new-side source from the locator or the reviewed shadow diff belongs here.
     private String verifiedCurrentCode;
     private String suggestedCode;
     private Integer codeStartLine;

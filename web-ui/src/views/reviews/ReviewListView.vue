@@ -128,16 +128,12 @@
         </el-table-column>
         <el-table-column label="任务状态" min-width="110">
           <template #default="{ row }">
-            <span :class="['state-pill', taskStatusClass(row.status)]">
-              {{ formatTaskStatus(row.status) }}
-            </span>
+            <ReviewStatePill kind="task" :value="row.status" />
           </template>
         </el-table-column>
         <el-table-column label="风险等级" min-width="110">
           <template #default="{ row }">
-            <span :class="['state-pill', riskLevelClass(row.riskLevel)]">
-              {{ row.riskLevel || "--" }}
-            </span>
+            <ReviewStatePill kind="risk" :value="row.riskLevel" />
           </template>
         </el-table-column>
         <el-table-column label="审查分数" min-width="100">
@@ -147,9 +143,7 @@
         </el-table-column>
         <el-table-column label="整改状态" min-width="120">
           <template #default="{ row }">
-            <span :class="['state-pill', fixStatusClass(row.fixStatus)]">
-              {{ formatFixStatus(row.fixStatus) }}
-            </span>
+            <ReviewStatePill :class="fixStatusClass(row.fixStatus)">{{ formatFixStatus(row.fixStatus) }}</ReviewStatePill>
           </template>
         </el-table-column>
         <el-table-column prop="operatorName" label="提交者" min-width="120" />
@@ -212,7 +206,7 @@
       </div>
     </section>
 
-    <el-drawer v-model="detailVisible" size="880px" destroy-on-close :show-close="false" class="review-detail-drawer">
+    <el-drawer v-model="detailVisible" size="min(880px, 100vw)" destroy-on-close :show-close="false" class="review-detail-drawer">
       <template #header>
         <div class="drawer-header">
           <div class="drawer-header__title">
@@ -307,104 +301,24 @@
           </article>
         </section>
 
-        <section class="detail-section detail-section--compliance">
-          <div class="compliance-head">
-            <div class="compliance-head__main">
-              <h5>合规性评估</h5>
-              <div class="detail-meta">
-                <span :class="['state-pill', taskStatusClass(detail.status)]">{{ formatTaskStatus(detail.status) }}</span>
-                <span :class="['state-pill', riskLevelClass(detail.riskLevel)]">{{ detail.riskLevel || "--" }}</span>
+        <ReviewReport v-model:languages="selectedCodeLanguages" :report="detail">
+          <template #failure>
+            <h5 class="section-title">失败原因</h5>
+            <div class="failure-detail">
+              <div class="failure-detail__summary">
+                <strong>{{ detail.failureSummary || "审查执行失败" }}</strong>
+              </div>
+              <div class="failure-detail__meta">
+                <span><label>错误码</label><code>{{ detail.errorCode || "--" }}</code></span>
+                <span><label>错误信息</label><code>{{ detail.errorMessage || "--" }}</code></span>
               </div>
             </div>
-            <div class="compliance-score">
-              <span class="compliance-score__label">得分</span>
-              <strong>{{ detail.finalScore ?? "--" }}</strong>
-            </div>
-          </div>
-
-          <div class="compliance-highlight">
-            <div class="compliance-highlight__title">评估摘要</div>
-            <p>{{ detail.summary || detail.briefSummary || "暂无摘要" }}</p>
-          </div>
-
-          <div class="compliance-deductions">
-            <div class="deduction-chip">
-              <span>建议评分</span>
-              <strong>{{ detail.suggestedScore ?? "--" }}</strong>
-            </div>
-            <div class="deduction-chip">
-              <span>扣分</span>
-              <strong>{{ detail.deductionScore ?? "--" }}</strong>
-            </div>
-          </div>
-
-          <div v-if="detail.scoreReason" class="score-note">
-            <p class="score-note__text">{{ detail.scoreReason }}</p>
-          </div>
-        </section>
-
-        <section v-if="isFailedTask(detail)" class="detail-section detail-section--failure">
-          <h5 class="section-title">失败原因</h5>
-          <div class="failure-detail">
-            <div class="failure-detail__summary">
-              <strong>{{ detail.failureSummary || "审查执行失败" }}</strong>
-            </div>
-            <div class="failure-detail__meta">
-              <span><label>错误码</label><code>{{ detail.errorCode || "--" }}</code></span>
-              <span><label>错误信息</label><code>{{ detail.errorMessage || "--" }}</code></span>
-            </div>
-          </div>
-        </section>
-
-        <section v-if="!isFailedTask(detail)" class="detail-section">
-          <h5 class="section-title">问题列表</h5>
-          <div v-if="detail.comments.length" class="comment-list">
-            <article v-for="comment in detail.comments" :key="comment.id" class="comment-card">
-              <div class="comment-head">
-                <strong>{{ comment.category || "代码问题" }}</strong>
-                <span :class="['state-pill', riskLevelClass(comment.severity)]">
-                  {{ comment.severity || "--" }}
-                </span>
-              </div>
-              <p class="comment-location">{{ comment.filePath || "--" }}:{{ comment.lineNo || "--" }}</p>
-              <p class="comment-body"><strong>问题：</strong>{{ comment.message }}</p>
-              <section v-if="comment.currentCode" class="code-pane code-pane--current">
-                <header>
-                  <span>当前代码</span>
-                  <el-select
-                    :model-value="resolveCodeLanguage(comment)"
-                    class="code-language-select"
-                    size="small"
-                    @change="setCodeLanguage(comment, $event)"
-                  >
-                    <el-option v-for="item in codeLanguageOptions" :key="item.value" :label="item.label" :value="item.value" />
-                  </el-select>
-                </header>
-                <pre><code class="hljs" v-html="highlightCode(comment.currentCode, resolveCodeLanguage(comment))"></code></pre>
-              </section>
-              <p class="suggestion"><strong>建议：</strong>{{ comment.suggestion || "暂无建议" }}</p>
-              <section v-if="comment.suggestedCode" class="code-pane code-pane--suggested">
-                <header>
-                  <span>建议修改</span>
-                  <el-select
-                    :model-value="resolveCodeLanguage(comment)"
-                    class="code-language-select"
-                    size="small"
-                    @change="setCodeLanguage(comment, $event)"
-                  >
-                    <el-option v-for="item in codeLanguageOptions" :key="item.value" :label="item.label" :value="item.value" />
-                  </el-select>
-                </header>
-                <pre><code class="hljs" v-html="highlightCode(comment.suggestedCode, resolveCodeLanguage(comment))"></code></pre>
-              </section>
-            </article>
-          </div>
-          <el-empty v-else description="暂无问题明细" />
-        </section>
+          </template>
+        </ReviewReport>
       </div>
     </el-drawer>
 
-    <el-dialog v-model="flowDialogVisible" title="流转历史" width="640px" destroy-on-close class="flow-history-dialog">
+    <el-dialog v-model="flowDialogVisible" title="流转历史" width="min(640px, 92vw)" destroy-on-close class="flow-history-dialog">
       <div v-if="fixFlows.length" class="fix-flow-list">
         <article v-for="flow in fixFlows" :key="flow.id" class="fix-flow-item">
           <div class="fix-flow-item__node" :class="fixStatusClass(flow.toStatus)" />
@@ -430,18 +344,9 @@
 import { computed, nextTick, onMounted, reactive, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { CloseBold, RefreshRight } from "@element-plus/icons-vue";
-import hljs from "highlight.js/lib/core";
-import bash from "highlight.js/lib/languages/bash";
-import cpp from "highlight.js/lib/languages/cpp";
-import css from "highlight.js/lib/languages/css";
-import java from "highlight.js/lib/languages/java";
-import javascript from "highlight.js/lib/languages/javascript";
-import json from "highlight.js/lib/languages/json";
-import python from "highlight.js/lib/languages/python";
-import sql from "highlight.js/lib/languages/sql";
-import typescript from "highlight.js/lib/languages/typescript";
-import xml from "highlight.js/lib/languages/xml";
-import "highlight.js/styles/idea.css";
+import ReviewReport from "./ReviewReport.vue";
+import ReviewStatePill from "./ReviewStatePill.vue";
+import type { ReviewReportData } from "../../api/reviewReport";
 import {
   approveFixReview,
   batchRetryReviewTask,
@@ -458,17 +363,6 @@ import {
 import { fetchProjects } from "../../api/projects";
 import { useAuthStore } from "../../stores/auth";
 import { useCompactActions } from "../useCompactActions";
-
-hljs.registerLanguage("bash", bash);
-hljs.registerLanguage("cpp", cpp);
-hljs.registerLanguage("css", css);
-hljs.registerLanguage("java", java);
-hljs.registerLanguage("javascript", javascript);
-hljs.registerLanguage("json", json);
-hljs.registerLanguage("python", python);
-hljs.registerLanguage("sql", sql);
-hljs.registerLanguage("typescript", typescript);
-hljs.registerLanguage("xml", xml);
 
 interface ProjectItem {
   id: number;
@@ -501,32 +395,13 @@ interface ReviewRecordItem {
   finishedAt: string | null;
 }
 
-interface ReviewCommentItem {
-  id: number;
-  filePath: string;
-  lineNo: number | null;
-  severity: string;
-  category: string;
-  message: string;
-  suggestion: string;
-  currentCode?: string | null;
-  suggestedCode?: string | null;
-  codeStartLine?: number | null;
-  codeEndLine?: number | null;
-  evidenceType?: string | null;
-  confidence?: string | null;
-  isPosted: boolean;
-  createdAt: string | null;
-}
-
-interface ReviewTaskDetail {
+interface ReviewTaskDetail extends ReviewReportData {
   taskId: number;
   projectId: number | null;
   projectName: string;
   targetId: string;
   targetTitle: string;
   submitBranch: string;
-  status: string;
   ownerUserId: number | null;
   ownerDisplayName: string;
   fixStatus: string;
@@ -545,14 +420,6 @@ interface ReviewTaskDetail {
   errorCode: string;
   errorMessage: string;
   failureSummary: string;
-  riskLevel: string;
-  suggestedScore: number | null;
-  deductionScore: number | null;
-  finalScore: number | null;
-  scoreReason: string;
-  summary: string;
-  briefSummary: string;
-  comments: ReviewCommentItem[];
 }
 
 interface BatchRetryResultItem {
@@ -584,22 +451,7 @@ const records = ref<ReviewRecordItem[]>([]);
 const selectedRows = ref<ReviewRecordItem[]>([]);
 const detail = ref<ReviewTaskDetail | null>(null);
 const fixFlows = ref<ReviewFixFlowItem[]>([]);
-const selectedCodeLanguages = reactive<Record<number, string>>({});
-
-const codeLanguageOptions = [
-  { label: "自动", value: "auto" },
-  { label: "Java", value: "java" },
-  { label: "JavaScript", value: "javascript" },
-  { label: "TypeScript", value: "typescript" },
-  { label: "SQL", value: "sql" },
-  { label: "Python", value: "python" },
-  { label: "C++", value: "cpp" },
-  { label: "XML", value: "xml" },
-  { label: "JSON", value: "json" },
-  { label: "CSS", value: "css" },
-  { label: "Shell", value: "bash" },
-  { label: "纯文本", value: "plaintext" }
-];
+const selectedCodeLanguages = ref<Record<string, string>>({});
 
 const hasSelection = computed(() => selectedRows.value.length > 0);
 const retryableSelectedRows = computed(() => selectedRows.value.filter(canManualRetry));
@@ -807,13 +659,6 @@ const canApproveFix = (task: ReviewTaskDetail | null) => {
 };
 
 const canRejectFix = (task: ReviewTaskDetail | null) => canApproveFix(task);
-
-const isFailedTask = (task: ReviewTaskDetail | null) => {
-  if (!task) {
-    return false;
-  }
-  return task.status === "FAILED";
-};
 
 const openFlowDialog = () => {
   flowDialogVisible.value = true;
@@ -1056,40 +901,6 @@ const formatFixStatus = (status: string | null | undefined) => {
   return "--";
 };
 
-const formatTaskStatus = (status: string | null | undefined) => {
-  const normalized = (status || "").toUpperCase();
-  if (normalized === "PENDING") {
-    return "待执行";
-  }
-  if (normalized === "RUNNING") {
-    return "执行中";
-  }
-  if (normalized === "SUCCESS") {
-    return "成功";
-  }
-  if (normalized === "FAILED") {
-    return "失败";
-  }
-  if (normalized === "CANCELED") {
-    return "已取消";
-  }
-  return "--";
-};
-
-const taskStatusClass = (status: string | null | undefined) => {
-  const normalized = (status || "").toUpperCase();
-  if (normalized === "SUCCESS") {
-    return "is-success";
-  }
-  if (normalized === "FAILED") {
-    return "is-danger";
-  }
-  if (normalized === "RUNNING") {
-    return "is-processing";
-  }
-  return "is-neutral";
-};
-
 const fixStatusClass = (status: string | null | undefined) => {
   const normalized = (status || "").toUpperCase();
   if (normalized === "REVIEW_PASSED") {
@@ -1105,90 +916,6 @@ const fixStatusClass = (status: string | null | undefined) => {
     return "is-neutral";
   }
   return "is-neutral";
-};
-
-const riskLevelClass = (riskLevel: string | null | undefined) => {
-  const normalized = (riskLevel || "").toUpperCase();
-  if (normalized === "HIGH" || normalized === "CRITICAL") {
-    return "is-danger";
-  }
-  if (normalized === "MEDIUM") {
-    return "is-warning";
-  }
-  if (normalized === "LOW") {
-    return "is-success";
-  }
-  return "is-neutral";
-};
-
-const escapeHtml = (value: string) =>
-  value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-
-const detectCodeLanguage = (filePath: string | null | undefined) => {
-  const normalized = (filePath || "").toLowerCase();
-  if (/\.(java)$/.test(normalized)) {
-    return "java";
-  }
-  if (/\.(js|jsx|mjs|cjs)$/.test(normalized)) {
-    return "javascript";
-  }
-  if (/\.(ts|tsx)$/.test(normalized)) {
-    return "typescript";
-  }
-  if (/\.(sql)$/.test(normalized)) {
-    return "sql";
-  }
-  if (/\.(py)$/.test(normalized)) {
-    return "python";
-  }
-  if (/\.(cpp|cc|cxx|c\+\+|hpp|hh|hxx|h)$/.test(normalized)) {
-    return "cpp";
-  }
-  if (/\.(xml|html|vue)$/.test(normalized)) {
-    return "xml";
-  }
-  if (/\.(json)$/.test(normalized)) {
-    return "json";
-  }
-  if (/\.(css|scss|less)$/.test(normalized)) {
-    return "css";
-  }
-  if (/\.(sh|bash|zsh|bat|cmd|ps1)$/.test(normalized)) {
-    return "bash";
-  }
-  return "auto";
-};
-
-const resolveCodeLanguage = (comment: ReviewCommentItem) => {
-  if (comment.id != null && selectedCodeLanguages[comment.id]) {
-    return selectedCodeLanguages[comment.id];
-  }
-  return detectCodeLanguage(comment.filePath);
-};
-
-const setCodeLanguage = (comment: ReviewCommentItem, language: string) => {
-  if (comment.id == null) {
-    return;
-  }
-  selectedCodeLanguages[comment.id] = language;
-};
-
-const highlightCode = (value: string | null | undefined, language: string) => {
-  if (!value) {
-    return "";
-  }
-  if (language && language !== "auto" && language !== "plaintext" && hljs.getLanguage(language)) {
-    return hljs.highlight(value, { language, ignoreIllegals: true }).value;
-  }
-  if (language === "auto") {
-    return hljs.highlightAuto(value).value;
-  }
-  return escapeHtml(value);
 };
 
 const compactActions = useCompactActions();
@@ -1427,62 +1154,10 @@ onMounted(async () => {
   color: var(--cr-text-soft);
 }
 
-.state-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 0;
-  border: 1px solid currentColor;
-  border-radius: 4px;
-  padding: 0 7px;
-  background: #ffffff;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 20px;
-  letter-spacing: 0;
-  text-transform: none;
-}
-
-.state-pill--hero {
-  min-width: 126px;
-  padding: 8px 16px;
-  font-size: 16px;
-  letter-spacing: 0;
-  text-transform: none;
-}
-
-.state-pill.is-success {
-  color: #389e0d;
-  border-color: #b7eb8f;
-  background: #f6ffed;
-}
-
-.state-pill.is-warning {
-  color: var(--cr-primary-deep);
-  border-color: #ffd591;
-  background: #fff7e6;
-}
-
-.state-pill.is-processing {
-  color: #0958d9;
-  border-color: #91caff;
-  background: #e6f4ff;
-}
-
-.state-pill.is-danger {
-  color: #b32222;
-  border-color: #ffccc7;
-  background: #fff2f0;
-}
-
-.state-pill.is-neutral {
-  color: #606266;
-  border-color: #e9ebec;
-  background: #ffffff;
-}
-
 .detail-drawer {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   gap: 14px;
   min-width: 0;
   max-width: 100%;
@@ -1787,22 +1462,6 @@ onMounted(async () => {
   color: var(--cr-primary-deep);
 }
 
-.detail-section {
-  min-width: 0;
-  max-width: 100%;
-  overflow-x: hidden;
-  border-radius: 10px;
-  background: #f8fafc;
-  padding: 16px;
-  border: 1px solid #ebeef5;
-  box-shadow: none;
-}
-
-.detail-section--compliance {
-  display: grid;
-  gap: 14px;
-}
-
 .compliance-head {
   display: flex;
   align-items: flex-start;
@@ -1827,31 +1486,6 @@ onMounted(async () => {
   color: var(--cr-text);
   font-size: 18px;
   font-weight: 800;
-}
-
-.compliance-score {
-  display: grid;
-  justify-items: end;
-  gap: 4px;
-}
-
-.compliance-score__label {
-  color: rgba(96, 98, 102, 0.76);
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.compliance-score strong {
-  color: var(--cr-primary-deep);
-  font-size: 42px;
-  line-height: 1;
-  font-weight: 900;
-}
-
-.compliance-score--status strong {
-  font-size: 16px;
 }
 
 .review-stamp-wrap {
@@ -1901,55 +1535,6 @@ onMounted(async () => {
   box-shadow: 0 1px 0 rgba(132, 116, 97, 0.08);
 }
 
-.compliance-highlight {
-  border: 1px solid #ebeef5;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.72);
-  padding: 14px;
-}
-
-.compliance-highlight__title {
-  margin-bottom: 8px;
-  color: var(--cr-text);
-  font-size: 12px;
-  font-weight: 800;
-}
-
-.compliance-highlight p {
-  margin: 0;
-  color: var(--cr-text-soft);
-  font-size: 12px;
-  line-height: 1.7;
-}
-
-.compliance-deductions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.deduction-chip {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid #ebeef5;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.72);
-}
-
-.deduction-chip span {
-  color: var(--cr-text-soft);
-  font-size: 11px;
-}
-
-.deduction-chip strong {
-  color: var(--cr-primary-deep);
-  font-size: 12px;
-  font-weight: 800;
-}
-
 .detail-grid {
   display: grid;
   gap: 14px;
@@ -1986,13 +1571,6 @@ onMounted(async () => {
   line-height: 1.7;
 }
 
-.detail-meta {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
 .detail-overview-grid .detail-meta {
   justify-content: flex-end;
 }
@@ -2012,24 +1590,6 @@ onMounted(async () => {
   color: var(--cr-primary-deep);
   font-size: 12px;
   font-weight: 800;
-}
-
-.score-note {
-  display: grid;
-  margin-top: -2px;
-  padding: 2px 2px 0 12px;
-}
-
-.score-note__text {
-  margin: 0;
-  color: rgba(120, 107, 93, 0.82);
-  font-size: 11px;
-  line-height: 1.6;
-}
-
-.detail-section--failure {
-  display: grid;
-  gap: 12px;
 }
 
 .failure-detail {
@@ -2192,136 +1752,6 @@ onMounted(async () => {
   line-height: 1.6;
 }
 
-.comment-list {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.comment-card {
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  border-radius: 10px;
-  background: var(--cr-surface-paper);
-  padding: 14px;
-}
-
-.comment-card p {
-  margin: 0;
-  color: var(--cr-text-soft);
-  font-size: 12px;
-  line-height: 1.7;
-}
-
-.comment-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-}
-
-.comment-head strong {
-  color: var(--cr-text);
-}
-
-.comment-location {
-  margin: 8px 0;
-  font-size: 11px;
-  line-height: 1.5;
-  color: rgba(120, 107, 93, 0.58);
-  word-break: break-all;
-}
-
-.comment-body {
-  color: var(--cr-text-soft);
-}
-
-.comment-body strong,
-.suggestion strong {
-  color: var(--cr-text);
-  font-weight: 800;
-}
-
-.suggestion {
-  margin-top: 14px;
-}
-
-.code-pane {
-  min-width: 0;
-  max-width: 100%;
-  margin-top: 10px;
-  overflow: hidden;
-  border: 1px solid #dfe5ef;
-  border-radius: 8px;
-  background: #f9fafc;
-}
-
-.code-pane header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 28px;
-  padding: 0 12px;
-  border-bottom: 1px solid #dfe5ef;
-  background: #f2f5f9;
-  color: #5f6b7a;
-  font-size: 11px;
-  font-weight: 800;
-}
-
-.code-language-select {
-  width: 118px;
-  flex: 0 0 118px;
-}
-
-.code-language-select :deep(.el-select__wrapper) {
-  min-height: 24px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.78);
-  box-shadow: 0 0 0 1px rgba(190, 199, 214, 0.78) inset;
-}
-
-.code-pane--suggested header {
-  background: #eef8f1;
-  color: #237a3b;
-}
-
-.code-pane--current {
-  margin-bottom: 14px;
-}
-
-.code-pane pre {
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  box-sizing: border-box;
-  margin: 0;
-  max-height: 260px;
-  overflow: auto;
-  background: #ffffff;
-  font-family: Consolas, "Courier New", monospace;
-  font-size: 12px;
-  line-height: 1.7;
-  tab-size: 2;
-  white-space: pre;
-}
-
-.code-pane .hljs {
-  display: block;
-  width: max-content;
-  min-width: 100%;
-  box-sizing: border-box;
-  padding: 12px 14px;
-  background: #ffffff;
-  color: #1f2328;
-  font-family: Consolas, "Courier New", monospace;
-  font-size: 12px;
-  line-height: 1.7;
-}
-
 .batch-bar-enter-active,
 .batch-bar-leave-active {
   transition: opacity 0.22s ease, transform 0.22s ease;
@@ -2351,8 +1781,7 @@ onMounted(async () => {
 
   .detail-overview-grid,
   .detail-grid--fix,
-  .overview-card__split,
-  .compliance-deductions {
+  .overview-card__split {
     grid-template-columns: 1fr;
   }
 
@@ -2375,10 +1804,6 @@ onMounted(async () => {
   .compliance-head {
     flex-direction: column;
     align-items: flex-start;
-  }
-
-  .compliance-score {
-    justify-items: start;
   }
 
   .detail-metric--align-end {

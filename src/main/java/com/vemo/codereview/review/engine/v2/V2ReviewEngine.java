@@ -82,6 +82,6 @@ public class V2ReviewEngine implements ReviewEngineExecutor {
         }
         List<ReviewBatchOutput> outputs = batchExecutor.execute(context.getTaskId(), context.getProjectId(),
             context, batches, config, session);
-        return ReviewEngineOutput.batched(aggregator.aggregate(outputs));
+        return ReviewEngineOutput.batched(aggregator.aggregate(outputs), session == null ? 0 : session.remainingExtraCalls());
     }
 }

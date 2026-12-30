@@ -6,7 +6,7 @@
   </div>
   <div v-else-if="!data?.total" class="table-panel state">
     暂无影子审查数据
-    <span class="hint">项目有影子审查记录后，这里会显示执行情况、问题分布和模型消耗。</span>
+    <span class="hint">项目有影子审查记录后，这里会显示执行情况、问题数量和模型消耗。</span>
   </div>
   <template v-else>
     <section class="table-panel">
@@ -18,22 +18,12 @@
         </div>
       </div>
     </section>
-    <section v-if="data.success" class="table-panel">
-      <h2>问题分布</h2>
-      <div class="counts issues">
-        <div v-for="(label, key) in groups" :key="key">
-          <span class="hint">{{ label }}</span>
-          <strong>{{ number(data[key]) }}</strong>
-        </div>
-      </div>
-      <p class="hint">同一组审查内，按文件、行号、类别和问题描述一一匹配。待确认项不参与匹配。</p>
-    </section>
     <section class="table-panel">
       <div class="between">
         <h2>成对样本对比</h2>
         <span class="hint">成功 {{ number(data.success) }} 组</span>
       </div>
-      <p class="hint">每项指标仅统计两侧均有数值的成功样本。问题数不含待确认项。未做人工标注，无法据此判断检出率或误报率。</p>
+      <p class="hint">每项指标仅统计两侧均有数值的成功样本。未做人工标注，无法据此判断检出率或误报率。</p>
       <div v-if="!data.success" class="state">暂无可对比的成对样本</div>
       <div v-else class="charts">
         <article v-for="metric in metrics" :key="metric.key">
@@ -60,7 +50,6 @@
         <el-table-column label="项目名称" :min-width="compact ? 200 : 132">
           <template #default="{ row }">
             {{ row.projectName }}
-            <span v-if="row.success" class="hint">仅 V1 {{ number(row.originalOnlyCount) }} · 仅 V2 {{ number(row.shadowOnlyCount) }}</span>
             <template v-if="compact">
               <div class="between"><span>成功 / 总数</span>{{ row.success }} / {{ row.total }}</div>
               <template v-if="row.success">
@@ -104,7 +93,6 @@ import { useShadowResource } from "./useShadowResource";
 const props = defineProps<{ filters: DateFilter }>();
 const compact = useCompactActions();
 const labels = { total: "全部", success: "成功", pending: "待执行", running: "执行中", failed: "失败", skipped: "已跳过", canceled: "已取消" };
-const groups = { commonCount: "共同", originalOnlyCount: "仅 V1", shadowOnlyCount: "仅 V2", pendingCount: "V2 待确认" };
 const projectMetrics = [
   { key: "issueCount", label: "问题总数", format: number },
   { key: "avgScore", label: "平均评分", format: number },
@@ -128,12 +116,10 @@ watch(() => props.filters, load, { immediate: true });
 </script>
 
 <style scoped>
-.issues + .hint, .between + .hint { margin-top: 8px; }
+.between + .hint { margin-top: 8px; }
 .counts { margin-top: 16px; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 16px; }
 .counts strong { display: block; font-size: 22px; margin-top: 3px; }
-.issues { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .counts div:nth-child(2) strong { color: var(--formal); }
-.issues div:nth-child(3) strong { color: var(--shadow); }
 .charts { display: grid; gap: 24px 40px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 22px; }
 .bar { display: grid; gap: 12px; grid-template-columns: auto 1fr minmax(95px, auto); align-items: center; font-size: 13px; margin-top: 9px; }
 .track, .track span { height: 6px; border-radius: 999px; display: block; }

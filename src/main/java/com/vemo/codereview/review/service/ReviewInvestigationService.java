@@ -117,6 +117,10 @@ public class ReviewInvestigationService {
             this.queries = queries;
         }
 
+        public int remainingExtraCalls() {
+            return Math.max(0, extraCalls);
+        }
+
         public Integer reviewOutputLimit(Integer modelLimit) {
             int limit = limitFor("REVIEW");
             if (modelLimit == null || modelLimit <= 0 || limit <= 0) return modelLimit;

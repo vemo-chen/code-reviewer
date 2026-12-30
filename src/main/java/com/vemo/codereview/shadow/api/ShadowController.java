@@ -60,8 +60,8 @@ public class ShadowController {
     }
 
     @GetMapping("/comparisons/{id}")
-    public ApiResponse<ShadowComparison> detail(@PathVariable long id) {
-        return ApiResponse.success(reports.detail(id));
+    public ApiResponse<ShadowComparison> detail(@PathVariable long id, @RequestParam(required = false) String view) {
+        return ApiResponse.success(reports.detail(id, view));
     }
 
     @GetMapping("/stats")

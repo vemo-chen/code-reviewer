@@ -17,10 +17,12 @@ import com.vemo.codereview.project.service.ProjectBranchReviewPolicy;
 import com.vemo.codereview.project.service.ProjectConfigService;
 import com.vemo.codereview.projecttemplate.service.ProjectTemplateResolverService;
 import com.vemo.codereview.review.engine.ReviewEngineInput;
+import com.vemo.codereview.review.engine.ReviewEngineOutput;
 import com.vemo.codereview.review.engine.v2.V2ReviewEngine;
 import com.vemo.codereview.review.model.AggregatedReviewOutput;
 import com.vemo.codereview.review.model.ReviewExecutionContext;
 import com.vemo.codereview.review.service.ReviewRuleService;
+import com.vemo.codereview.shadow.ShadowSnapshot;
 import com.vemo.codereview.webhook.model.GitLabWebhookPayload;
 import java.io.IOException;
 import java.time.OffsetDateTime;
@@ -45,6 +47,8 @@ public class ShadowReviewRunner {
     private final ObjectMapper mapper;
     private final GitLabApiClient gitLab;
     private final V2ReviewEngine engine;
+    private final ShadowCurrentCode currentCode;
+    private final ShadowFixSuggestions fixes;
 
     public ShadowOutcome run(long shadowTaskId, String executionToken) {
         ShadowSource source = ShadowSource.load(db, shadowTaskId, executionToken);
@@ -87,10 +91,16 @@ public class ShadowReviewRunner {
         }
 
         source.checkClaim(db);
-        AggregatedReviewOutput result = engine.execute(input).getAggregate();
+        ReviewEngineOutput review = engine.execute(input);
+        AggregatedReviewOutput result = review.getAggregate();
         source.checkClaim(db);
         require(result != null && result.getSummary() != null && source.model.equals(result.getModelName()),
             "模型响应与正式审查模型不一致");
+        ShadowSnapshot.withOptionalCode(mapper, result, () -> {
+            currentCode.fill(result.getSummary(), context);
+            fixes.complete(result, () -> sameModel(project, source.model), review.getRemainingExtraCalls(),
+                () -> source.checkClaim(db));
+        });
         return new ShadowOutcome(result.getSummary(), result.getInputTokens(), result.getOutputTokens(),
             result.getLatencyMs(), context.getTargetRef(), source.head);
     }
